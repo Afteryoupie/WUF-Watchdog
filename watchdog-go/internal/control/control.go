@@ -89,7 +89,7 @@ func Stop(ctx context.Context, c launch.Config) error {
 	}
 	defer response.Body.Close()
 	var reply struct{ Status string }
-	if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&reply) != nil || reply.Status != "stopped" {
+	if response.StatusCode != 200 || launch.ReadReply(response.Body, 65536, &reply) != nil || reply.Status != "stopped" {
 		return fmt.Errorf("WUF did not acknowledge stop (HTTP %d)", response.StatusCode)
 	}
 	return waitForExit(ctx, health.PID)

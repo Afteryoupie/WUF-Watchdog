@@ -3,6 +3,7 @@ package tooling
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"wuf-translate/watchdog-go/internal/launch"
@@ -28,13 +30,7 @@ func copyFile(source, target string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	_, writeErr := f.Write(data)
-	closeErr := f.Close()
-	return errors.Join(writeErr, closeErr)
+	return writeNew(target, data)
 }
 
 func writeNew(path string, data []byte) error {
@@ -149,6 +145,14 @@ func run(executable, cwd string, env []string, args ...string) error {
 	return command.Run()
 }
 
+func copyGoLicense(root, dest string) error {
+	path := filepath.Join(root, "LICENSE")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		path = filepath.Join(filepath.Dir(root), "LICENSE") // Homebrew libexec
+	}
+	return copyFile(path, dest)
+}
+
 func BuildMac(repo, app, goExe, swiftc string, layoutOnly bool) error {
 	if !layoutOnly && runtime.GOOS != "darwin" {
 		return errors.New("compile and sign on native macOS; --layout-only is available elsewhere")
@@ -177,14 +181,7 @@ func BuildMac(repo, app, goExe, swiftc string, layoutOnly bool) error {
 	if err != nil {
 		return err
 	}
-	goLicense := filepath.Join(strings.TrimSpace(string(root)), "LICENSE")
-	if _, statErr := os.Stat(goLicense); statErr != nil {
-		parentLicense := filepath.Join(filepath.Dir(strings.TrimSpace(string(root))), "LICENSE")
-		if _, pErr := os.Stat(parentLicense); pErr == nil {
-			goLicense = parentLicense
-		}
-	}
-	if err := copyFile(goLicense, filepath.Join(resources, "GO-LICENSE.txt")); err != nil {
+	if err := copyGoLicense(strings.TrimSpace(string(root)), filepath.Join(resources, "GO-LICENSE.txt")); err != nil {
 		return err
 	}
 	if err := writeNew(filepath.Join(resources, "NOTICE.txt"), []byte("First-party code: Apache-2.0. Go runtime: BSD-3-Clause. Models and inference runtimes supplied separately.\n")); err != nil {
@@ -195,78 +192,111 @@ func BuildMac(repo, app, goExe, swiftc string, layoutOnly bool) error {
 
 // Parse only the XML types we write. Foreign/binary plists are refused, never replaced.
 func readPlist(data []byte) (map[string]any, error) {
+	type node struct {
+		XMLName  xml.Name
+		Text     string `xml:",chardata"`
+		Children []node `xml:",any"`
+	}
+	var root node
 	d := xml.NewDecoder(bytes.NewReader(data))
-	result := map[string]any{}
-	key := ""
+	if err := d.Decode(&root); err != nil {
+		return nil, err
+	}
+	invalid := errors.New("unexpected LaunchAgent property list")
 	for {
-		token, err := d.Token()
+		tok, err := d.Token()
 		if err == io.EOF {
-			return result, nil
+			break
 		}
-		if err != nil {
-			return nil, err
-		}
-		start, ok := token.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		switch start.Name.Local {
-		case "key":
-			if err := d.DecodeElement(&key, &start); err != nil {
-				return nil, err
-			}
-		case "string":
-			var value string
-			if err := d.DecodeElement(&value, &start); err != nil {
-				return nil, err
-			}
-			result[key] = value
-		case "true":
-			result[key] = true
-		case "false":
-			result[key] = false
-		case "array":
-			var values struct {
-				Strings []string `xml:"string"`
-			}
-			if err := d.DecodeElement(&values, &start); err != nil {
-				return nil, err
-			}
-			result[key] = values.Strings
+		if text, ok := tok.(xml.CharData); err != nil || !ok || len(bytes.TrimSpace(text)) != 0 {
+			return nil, invalid
 		}
 	}
+	if root.XMLName.Local != "plist" || len(root.Children) != 1 || strings.TrimSpace(root.Text) != "" {
+		return nil, invalid
+	}
+	dict := root.Children[0]
+	fields := dict.Children
+	if dict.XMLName.Local != "dict" || len(fields)%2 != 0 || strings.TrimSpace(dict.Text) != "" {
+		return nil, invalid
+	}
+	result := map[string]any{}
+	for i := 0; i < len(fields); i += 2 {
+		k, v := fields[i], fields[i+1]
+		if _, dup := result[k.Text]; dup || k.XMLName.Local != "key" || len(k.Children) != 0 {
+			return nil, invalid
+		}
+		if v.XMLName.Local != "array" && len(v.Children) != 0 || v.XMLName.Local != "string" && strings.TrimSpace(v.Text) != "" {
+			return nil, invalid
+		}
+		switch v.XMLName.Local {
+		case "string":
+			result[k.Text] = v.Text
+		case "true", "false":
+			result[k.Text] = v.XMLName.Local == "true"
+		case "array":
+			items := make([]string, len(v.Children))
+			for j, child := range v.Children {
+				if child.XMLName.Local != "string" || len(child.Children) != 0 {
+					return nil, invalid
+				}
+				items[j] = child.Text
+			}
+			result[k.Text] = items
+		default:
+			return nil, invalid
+		}
+	}
+	return result, nil
 }
 
-func matches(path string, expected map[string]any, plist bool) (bool, error) {
+// Registration reports whether the file exists and belongs to this app.
+func Registration(path string, expected map[string]any) (exists, match bool, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return true, false, err
+	}
+	if filepath.Ext(path) == ".plist" {
+		actual, err := readPlist(data)
+		return true, err == nil && reflect.DeepEqual(actual, expected), err
 	}
 	var actual map[string]any
-	if plist {
-		actual, err = readPlist(data)
-	} else {
-		err = json.Unmarshal(data, &actual)
-		if err == nil {
-			a, _ := json.Marshal(actual)
-			b, _ := json.Marshal(expected)
-			return bytes.Equal(a, b), nil
-		}
+	if err := json.Unmarshal(data, &actual); err != nil {
+		return true, false, err
 	}
-	return err == nil && reflect.DeepEqual(actual, expected), err
+	a, _ := json.Marshal(actual)
+	b, err := json.Marshal(expected)
+	return true, err == nil && bytes.Equal(a, b), err
+}
+
+func MacRegistrationPaths(home string) (agent string, manifests []string) {
+	agent = filepath.Join(home, "Library", "LaunchAgents", LoginLabel+".plist")
+	for _, browser := range []string{"Google/Chrome", "Microsoft Edge"} {
+		manifests = append(manifests, filepath.Join(home, "Library", "Application Support", filepath.FromSlash(browser), "NativeMessagingHosts", launch.HostName+".json"))
+	}
+	return agent, manifests
+}
+
+func Bootout(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, "/bin/launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+LoginLabel)
+	data, err := cmd.CombinedOutput()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (exit.ExitCode() == 3 || exit.ExitCode() == 113) {
+			return nil
+		}
+		return fmt.Errorf("launchctl failed, entry preserved: %w: %s", err, strings.TrimSpace(string(data)))
+	}
+	return nil
 }
 
 // InstallMac never changes an unrelated registration, login entry, model or setting.
 func InstallMac(action, app, home string, bootout func() error) (err error) {
 	expected := HostManifest(app)
-	agent := filepath.Join(home, "Library", "LaunchAgents", LoginLabel+".plist")
-	manifests := []string{}
-	for _, browser := range []string{"Google/Chrome", "Microsoft Edge"} {
-		manifests = append(manifests, filepath.Join(home, "Library", "Application Support", filepath.FromSlash(browser), "NativeMessagingHosts", launch.HostName+".json"))
-	}
+	agent, manifests := MacRegistrationPaths(home)
 	if action == "install" || action == "enable-autostart" {
 		for _, name := range []string{"app", "native-host", "tray", "watchdog"} {
 			info, err := os.Stat(filepath.Join(app, "Contents", "MacOS", name))
@@ -281,11 +311,11 @@ func InstallMac(action, app, home string, bootout func() error) (err error) {
 	switch action {
 	case "install":
 		for _, p := range manifests {
-			ok, err := matches(p, expected, false)
+			exists, ok, err := Registration(p, expected)
 			if err != nil {
 				return err
 			}
-			if !ok {
+			if exists && !ok {
 				return fmt.Errorf("refusing foreign registration: %s", p)
 			}
 		}
@@ -294,7 +324,7 @@ func InstallMac(action, app, home string, bootout func() error) (err error) {
 		defer func() {
 			if err != nil {
 				for _, created := range added {
-					if ok, _ := matches(created, expected, false); ok {
+					if _, ok, _ := Registration(created, expected); ok {
 						_ = os.Remove(created)
 					}
 				}
@@ -313,14 +343,14 @@ func InstallMac(action, app, home string, bootout func() error) (err error) {
 			added = append(added, p)
 		}
 	case "enable-autostart":
-		ok, err := matches(agent, LoginAgent(app), true)
+		exists, ok, err := Registration(agent, LoginAgent(app))
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if exists && !ok {
 			return errors.New("refusing foreign LaunchAgent")
 		}
-		if _, err := os.Stat(agent); err == nil {
+		if exists {
 			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(agent), 0755); err != nil {
@@ -334,10 +364,7 @@ func InstallMac(action, app, home string, bootout func() error) (err error) {
 	case "uninstall", "disable-autostart":
 		if action == "uninstall" {
 			for _, p := range manifests {
-				if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				ok, err := matches(p, expected, false)
+				_, ok, err := Registration(p, expected)
 				if err != nil {
 					return err
 				}
@@ -348,10 +375,7 @@ func InstallMac(action, app, home string, bootout func() error) (err error) {
 				}
 			}
 		}
-		if _, err := os.Stat(agent); errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		ok, err := matches(agent, LoginAgent(app), true)
+		_, ok, err := Registration(agent, LoginAgent(app))
 		if err != nil {
 			return err
 		}

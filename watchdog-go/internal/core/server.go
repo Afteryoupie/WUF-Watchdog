@@ -4,6 +4,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +29,6 @@ type API struct {
 	Autostart  func(context.Context, *bool) (control.AutostartStatus, error)
 	manager    *Manager
 	dashboard  string
-	publicPort int
 	transport  *http.Transport
 	once       sync.Once
 	done       chan struct{}
@@ -48,7 +48,7 @@ func NewAPI(manager *Manager, dashboard string, publicPort int) *API {
 		manager.onStop = transport.CloseIdleConnections
 		manager.mu.Unlock()
 	}
-	return &API{manager: manager, dashboard: dashboard, publicPort: publicPort,
+	return &API{manager: manager, dashboard: strings.ReplaceAll(dashboard, "__PUBLIC_PORT__", strconv.Itoa(publicPort)),
 		done: make(chan struct{}), transport: transport}
 }
 
@@ -72,6 +72,10 @@ func writeJSON(w http.ResponseWriter, code int, payload any) {
 		http.Error(w, "JSON encoding failed", 500)
 		return
 	}
+	writeJSONBytes(w, code, data)
+}
+
+func writeJSONBytes(w http.ResponseWriter, code int, data []byte) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(code)
@@ -92,33 +96,43 @@ func browserRedirect(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func (a *API) status() Snapshot {
-	return a.manager.Snapshot()
-}
-
 func readObject(w http.ResponseWriter, r *http.Request, limit int64) (map[string]any, error) {
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if err != nil {
-		return nil, err
-	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+	decoder.UseNumber()
 	var body map[string]any
-	if err := json.Unmarshal(data, &body); err != nil {
+	if err := decoder.Decode(&body); err != nil {
 		return nil, err
 	}
-	if body == nil {
-		return nil, errors.New("Expected a JSON object")
+	if body == nil || decoder.Decode(new(struct{})) != io.EOF {
+		return nil, errors.New("expected one JSON object")
 	}
 	return body, nil
 }
 
-func (a *API) serveSetup(w http.ResponseWriter, r *http.Request) {
-	w.Header().Del("Access-Control-Allow-Origin")
-	w.Header().Set("Cache-Control", "no-store")
+func (a *API) serveSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "POST" {
+		w.Header().Del("Access-Control-Allow-Origin")
+		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, 405, "Use GET or POST")
 		return
 	}
 	if !validateManagementRequest(w, r, false) {
+		return
+	}
+	var body map[string]any
+	if r.Method == "POST" {
+		media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || media != "application/json" {
+			writeError(w, 415, "Expected application/json")
+			return
+		}
+		// Invalid or multi-field requests get the route's usual validation error.
+		if obj, err := readObject(w, r, 1024); err == nil && len(obj) == 1 {
+			body = obj
+		}
+	}
+	if r.URL.Path == "/api/autostart" {
+		a.serveAutostart(w, r, body)
 		return
 	}
 	fmBin := ""
@@ -133,17 +147,7 @@ func (a *API) serveSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, setup.QueryStatus(r.Context(), "", fmBin))
 		return
 	}
-	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if media != "application/json" {
-		writeError(w, 415, "Expected application/json")
-		return
-	}
-	body, err := readObject(w, r, 1024)
-	action, valid := body["action"].(string)
-	if err != nil || !valid || len(body) != 1 || strings.TrimSpace(action) == "" {
-		writeJSON(w, 400, map[string]string{"status": "error", "message": "不支援的設定動作"})
-		return
-	}
+	action, _ := body["action"].(string)
 	var actionErr error
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "enable-autostart":
@@ -169,17 +173,21 @@ func (a *API) serveSetup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"status": "ok", "setup": setup.QueryStatus(r.Context(), "", fmBin)})
 }
 
+func (a *API) refresh(w http.ResponseWriter) bool {
+	if err := a.manager.Refresh(); err != nil {
+		writeError(w, 500, err.Error())
+		return false
+	}
+	return true
+}
+
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := responseContext(r)
 	defer cancel()
 	r = r.WithContext(ctx)
 	path, method := r.URL.Path, r.Method
-	if path == "/api/autostart" {
-		a.serveAutostart(w, r)
-		return
-	}
-	if path == "/api/setup" {
-		a.serveSetup(w, r)
+	if path == "/api/setup" || path == "/api/autostart" {
+		a.serveSettings(w, r)
 		return
 	}
 	if strings.HasPrefix(path, "/v1/") {
@@ -194,12 +202,11 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if method == "GET" {
 			switch path {
 			case "/v1/models", "/v1/models/":
-				if err := a.manager.Refresh(); err != nil {
-					writeError(w, 500, err.Error())
+				if !a.refresh(w) {
 					return
 				}
 				items := []map[string]any{}
-				for _, model := range a.manager.Snapshot().Models {
+				for _, model := range a.manager.snapshot().Models {
 					items = append(items, modelItem(model.ID), modelItem(model.Path))
 				}
 				items = append(items, modelItem("default"))
@@ -218,38 +225,38 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if method == "GET" {
 		switch path {
 		case "/health", "/api/health":
-			s := a.manager.Snapshot()
+			s := a.manager.snapshot()
 			writeJSON(w, 200, map[string]any{"status": "ok", "llm_status": s.Status, "current_model": s.CurrentModel,
 				"service": "wuf-translate", "protocol_version": 1, "pid": os.Getpid()})
 			return
-		case "/api/status":
-			if !validateManagementRequest(w, r, true) {
+		case "/api/status", "/", "/status":
+			if path == "/api/status" && !validateManagementRequest(w, r, true) {
 				return
 			}
-			if err := a.manager.Refresh(); err != nil {
-				writeError(w, 500, err.Error())
+			if !a.refresh(w) {
 				return
 			}
-			writeJSON(w, 200, a.status())
-			return
-		case "/", "/status":
-			if err := a.manager.Refresh(); err != nil {
-				writeError(w, 500, err.Error())
-				return
-			}
-			if a.dashboard == "" {
-				http.Error(w, "Dashboard resource is not installed", 503)
-				return
-			}
-			data, err := json.Marshal(a.status())
+			data, err := json.Marshal(a.manager.snapshot())
 			if err != nil {
 				writeError(w, 500, err.Error())
 				return
 			}
-			html := strings.ReplaceAll(a.dashboard, "__INITIAL_STATE_JSON__", string(data))
-			html = strings.ReplaceAll(html, "__PUBLIC_PORT__", strconv.Itoa(a.publicPort))
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			io.WriteString(w, html)
+			if path != "/api/status" {
+				if a.dashboard == "" {
+					http.Error(w, "Dashboard resource is not installed", 503)
+					return
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				io.WriteString(w, strings.ReplaceAll(a.dashboard, "__INITIAL_STATE_JSON__", string(data)))
+				return
+			}
+			tag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+			w.Header().Set("ETag", tag)
+			if r.Header.Get("If-None-Match") == tag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			writeJSONBytes(w, 200, data)
 			return
 		case "/favicon.ico":
 			w.WriteHeader(204)
@@ -304,8 +311,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 400, map[string]string{"error": "缺少 model 參數"})
 				return
 			}
-			if err := a.manager.Refresh(); err != nil {
-				writeError(w, 500, err.Error())
+			if !a.refresh(w) {
 				return
 			}
 			err := a.manager.Switch(r.Context(), alias)
@@ -316,13 +322,14 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if browserRedirect(w, r) {
 				return
 			}
+			current := a.manager.snapshot().CurrentModel
 			status, message := "ok", ""
 			if err != nil {
 				status, message = "error", err.Error()
 			} else {
-				message = "已成功切換並啟動 " + a.manager.Snapshot().CurrentModel
+				message = "已成功切換並啟動 " + current
 			}
-			writeJSON(w, 200, map[string]string{"status": status, "message": message, "current_model": a.manager.Snapshot().CurrentModel})
+			writeJSON(w, 200, map[string]string{"status": status, "message": message, "current_model": current})
 			return
 		case "/api/toggle_auto_sleep", "/api/auto_sleep":
 			if !validateManagementRequest(w, r, true) {
@@ -372,33 +379,28 @@ func (a *API) inference(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "Use Content-Length for inference requests")
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16*1024*1024))
-	if err != nil {
-		writeError(w, 400, err.Error())
-		return
-	}
+	const limit = 16 << 20
+	var body []byte
 	var payload map[string]any
+	var err error
 	alias := ""
-	if len(body) > 0 && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
-		err := json.Unmarshal(body, &payload)
-		if payload == nil || err != nil {
+	if r.ContentLength != 0 && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		payload, err = readObject(w, r, limit)
+		var ok bool
+		alias, ok = payload["model"].(string)
+		if err != nil || !ok && payload["model"] != nil {
 			writeError(w, 400, "Expected a JSON object with a string model")
 			return
 		}
-		if value, exists := payload["model"]; exists && value != nil {
-			var ok bool
-			alias, ok = value.(string)
-			if !ok {
-				writeError(w, 400, "Expected a JSON object with a string model")
-				return
-			}
-		}
-	}
-	if !a.manager.HasModel(alias) {
-		if err := a.manager.Refresh(); err != nil {
-			writeError(w, 500, err.Error())
+	} else {
+		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		if err != nil {
+			writeError(w, 400, err.Error())
 			return
 		}
+	}
+	if !a.manager.HasModel(alias) && !a.refresh(w) {
+		return
 	}
 	err = a.manager.WithModel(r.Context(), alias, func(ctx context.Context, model Model) error {
 		outBody := body
@@ -483,39 +485,33 @@ func AdaptPayload(payload map[string]any, model Model) {
 			}
 		}
 	}
+	payload["model"] = model.Path
 	switch model.Type {
-	case "apple-api":
-		payload["model"] = "permissive"
-		if _, hasStream := payload["stream"]; !hasStream {
-			payload["stream"] = false
-		}
-	case "apple":
+	case "apple-api", "apple":
 		payload["model"] = "system"
-		if _, hasStream := payload["stream"]; !hasStream {
+		if model.Type == "apple-api" {
+			payload["model"] = "permissive"
+		}
+		if _, ok := payload["stream"]; !ok {
 			payload["stream"] = false
 		}
 	case "omlx":
 		payload["model"] = model.ID
 	case "plamo-mlx":
-		payload["model"] = model.Path
 		adaptPLaMoPayload(payload, target)
 	case "gguf":
-		payload["model"] = model.Path
 		if strings.Contains(lowerID, "plamo-3-translate") ||
 			strings.Contains(strings.ToLower(filepath.Base(model.Path)), "plamo-3-translate") {
 			setPLaMoTarget(payload, target)
 		}
-	default:
-		payload["model"] = model.Path
 	}
 }
 
 func stripBrowserOriginHeaders(header http.Header) {
-	header.Del("Origin")
-	header.Del("Referer")
 	for key := range header {
-		if strings.HasPrefix(strings.ToLower(key), "sec-fetch-") {
-			header.Del(key)
+		lower := strings.ToLower(key)
+		if lower == "origin" || lower == "referer" || strings.HasPrefix(lower, "sec-fetch-") {
+			delete(header, key)
 		}
 	}
 }

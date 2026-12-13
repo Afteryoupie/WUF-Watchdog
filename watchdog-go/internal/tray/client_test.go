@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -69,5 +70,46 @@ func TestActionRejectsHTTP200LoadFailure(t *testing.T) {
 	defer server.Close()
 	if err := NewClient(server.URL).Action(context.Background(), "wake", nil); err == nil {
 		t.Fatal("HTTP 200 was mistaken for successful readiness")
+	}
+}
+
+type replyTransport string
+
+func (body replyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+}
+
+func FuzzTrayResponses(f *testing.F) {
+	f.Add("ok", "{}")
+	f.Add("ok", "\n")
+	f.Add("", "")
+	f.Add("error", "")
+	f.Add("stopped", "")
+	f.Fuzz(func(t *testing.T, status, suffix string) {
+		if len(status)+len(suffix) > 4096 {
+			return
+		}
+		raw, _ := json.Marshal(map[string]string{"status": status})
+		client := NewClient("http://localhost")
+		client.HTTP.Transport = replyTransport(string(raw) + suffix)
+		for _, action := range []string{"wake", "stop"} {
+			err := client.Action(context.Background(), action, nil)
+			valid := strings.Trim(suffix, " \n\r\t") == "" && (status == "ok" || action == "stop" && status == "stopped")
+			if (err == nil) != valid {
+				t.Fatalf("%s status=%q suffix=%q err=%v", action, status, suffix, err)
+			}
+		}
+	})
+}
+
+func TestTrayResponseSizeLimit(t *testing.T) {
+	for _, size := range []int{1 << 20, 1<<20 + 1} {
+		c := NewClient("http://localhost")
+		const obj = `{"status":"running"}`
+		c.HTTP.Transport = replyTransport(obj + strings.Repeat(" ", size-len(obj)))
+		_, err := c.Status(context.Background())
+		if (err == nil) != (size == 1<<20) {
+			t.Fatal(size, err)
+		}
 	}
 }

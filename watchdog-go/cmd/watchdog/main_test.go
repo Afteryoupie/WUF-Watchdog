@@ -4,6 +4,8 @@ package main
 import (
 	"reflect"
 	"testing"
+
+	"wuf-translate/watchdog-go/internal/launch"
 )
 
 func TestStripLegacyFlags(t *testing.T) {
@@ -20,7 +22,7 @@ func TestStripLegacyFlags(t *testing.T) {
 		"--dashboard=/tmp/dashboard.html",
 		"--models-dir", "/tmp/models",
 	}
-	got := stripLegacyFlags(in)
+	got := launch.StripLegacyFlags(in)
 	want := []string{
 		"--listen", "127.0.0.1:8080",
 		"--dashboard=/tmp/dashboard.html",

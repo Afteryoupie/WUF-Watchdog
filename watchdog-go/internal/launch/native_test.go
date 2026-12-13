@@ -13,10 +13,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestBundlePathsResolveAfterMoving(t *testing.T) {
@@ -223,4 +225,96 @@ func TestConfigRejectsRemoteAndShellLaunchers(t *testing.T) {
 	if c.Core != filepath.Join(root, "watchdog.exe") || strings.HasSuffix(c.BaseURL, "/") {
 		t.Fatal(c)
 	}
+}
+
+func FuzzLegacyArguments(f *testing.F) {
+	f.Add(uint8(0), true, false, "old path")
+	f.Add(uint8(2), false, true, "--python")
+	f.Add(uint8(6), false, false, "=8082")
+	f.Fuzz(func(t *testing.T, idx uint8, single, joined bool, value string) {
+		if len(value) > 512 || !utf8.ValidString(value) {
+			return
+		}
+		flags := []string{"laya-root", "laya-model", "laya-python", "python", "rapid-mlx", "omlx", "decision-port"}
+		name := "--" + flags[int(idx)%len(flags)]
+		if single {
+			name = name[1:]
+		}
+		args := []string{"--listen", "localhost:8080"}
+		if joined {
+			args = append(args, name+"="+value)
+		} else {
+			args = append(args, name, value)
+		}
+		tail := []string{"--", "--python", "literal", "--dashboard=relative"}
+		args = append(args, "--dashboard", "file.html")
+		args = append(args, tail...)
+		root := t.TempDir()
+		path := filepath.Join(root, "launch.json")
+		data, err := json.Marshal(Config{Core: "watchdog", Arguments: args, TrayArguments: args, DataDir: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		config, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append([]string{"--listen", "localhost:8080", "--dashboard", filepath.Join(root, "file.html")}, tail...)
+		if !slices.Equal(config.Arguments, want) || !slices.Equal(config.TrayArguments, want) {
+			t.Fatal(config.Arguments, config.TrayArguments, want)
+		}
+	})
+}
+
+func FuzzNativeFraming(f *testing.F) {
+	f.Add([]byte(`{"action":"start"}`), uint32(18))
+	f.Add([]byte{0xff}, uint32(1))
+	f.Add([]byte("true"), uint32(65537))
+	f.Fuzz(func(t *testing.T, payload []byte, n uint32) {
+		if len(payload) > 1<<17 {
+			return
+		}
+		frame := binary.LittleEndian.AppendUint32(nil, n)
+		frame = append(frame, payload...)
+		stream := bytes.NewReader(frame)
+		got, err := ReadMessage(stream)
+		valid := n > 0 && n <= 65536 && uint64(n) <= uint64(len(payload)) && utf8.Valid(payload[:n]) && json.Valid(payload[:n])
+		if (err == nil) != valid {
+			t.Fatal(n, len(payload), err)
+		}
+		if valid && (!bytes.Equal(got, payload[:n]) || stream.Len() != len(payload)-int(n)) {
+			t.Fatal("read crossed frame boundary")
+		}
+		var out bytes.Buffer
+		if err := WriteMessage(&out, string(payload)); err != nil {
+			t.Fatal(err)
+		}
+		raw := out.Bytes()
+		want, _ := json.Marshal(string(payload))
+		if int(binary.LittleEndian.Uint32(raw)) != len(want) || !bytes.Equal(raw[4:], want) {
+			t.Fatal("invalid reply")
+		}
+	})
+}
+
+func FuzzHealthReply(f *testing.F) {
+	f.Add("{}", uint32(0))
+	f.Add("", uint32(65536))
+	f.Add("\n", uint32(0))
+	f.Fuzz(func(t *testing.T, suffix string, pad uint32) {
+		if len(suffix) > 1024 {
+			return
+		}
+		body := `{"status":"ok","pid":123,"service":"wuf-translate","protocol_version":1}` + strings.Repeat(" ", int(pad%66000)) + suffix
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) }))
+		defer server.Close()
+		health, err := Probe(context.Background(), server.URL)
+		valid := len(body) <= 65536 && strings.Trim(suffix, " \n\r\t") == ""
+		if (err == nil) != valid || valid && health.PID != 123 {
+			t.Fatal(len(body), err)
+		}
+	})
 }

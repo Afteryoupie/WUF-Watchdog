@@ -7,10 +7,6 @@ import (
 	"runtime"
 )
 
-const (
-	LoginLabel = "local.wuf.translate.watchdog"
-)
-
 type Status struct {
 	Platform         string `json:"platform"`
 	NativeHost       string `json:"native_host"`
@@ -21,7 +17,10 @@ type Status struct {
 	FMMessage        string `json:"fm_message,omitempty"`
 }
 
-func currentExe() string {
+func currentExe(path string) string {
+	if path != "" {
+		return path
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return ""
@@ -32,34 +31,22 @@ func currentExe() string {
 // EnsureNativeHost registers the current-user browser Native Messaging host when
 // running from a packaged bundle/directory, without overwriting foreign entries.
 func EnsureNativeHost(exePath string) error {
-	if exePath == "" {
-		exePath = currentExe()
-	}
-	return ensureNativeHost(exePath)
+	return ensureNativeHost(currentExe(exePath))
 }
 
 // QueryStatus inspects Native Host registration, login autostart, and macOS fm readiness.
 func QueryStatus(ctx context.Context, exePath, fmBin string) Status {
-	if exePath == "" {
-		exePath = currentExe()
-	}
-	st := queryPlatformStatus(ctx, exePath, fmBin)
+	st := queryPlatformStatus(ctx, currentExe(exePath), fmBin)
 	st.Platform = runtime.GOOS
 	return st
 }
 
 // SetAutostart enables or disables login autostart for the current user.
 func SetAutostart(exePath string, enabled bool) error {
-	if exePath == "" {
-		exePath = currentExe()
-	}
-	return setAutostart(exePath, enabled)
+	return setAutostart(currentExe(exePath), enabled)
 }
 
 // Uninstall removes matching current-user Native Host and login autostart entries.
 func Uninstall(exePath string) error {
-	if exePath == "" {
-		exePath = currentExe()
-	}
-	return uninstall(exePath)
+	return uninstall(currentExe(exePath))
 }

@@ -2,6 +2,7 @@
 package tray
 
 import (
+	"net/url"
 	"runtime"
 	"syscall"
 	"testing"
@@ -19,7 +20,7 @@ func TestNativeMenuUpdatesBusyState(t *testing.T) {
 		t.Fatal("CreatePopupMenu failed")
 	}
 	defer destroyMenu.Call(root)
-	c := &controller{popup: root, modelMenu: models, updated: time.Now(), actions: map[uint32]menuAction{}, modelIDs: map[uint32]string{1000: "full-model-ID"}}
+	c := &controller{popup: root, modelMenu: models, updated: time.Now(), actions: map[uint32]menuAction{1000: {"switch", url.Values{"model": {"full-model-ID"}}}}}
 	c.append(root, 10, "status", false, false)
 	c.append(root, 11, "countdown", false, false)
 	c.append(root, 12, "feedback", false, false)
@@ -48,5 +49,11 @@ func TestNativeMenuUpdatesBusyState(t *testing.T) {
 	}
 	if c.actions[20].path != "sleep" {
 		t.Fatal("displayed action does not match operation")
+	}
+	c.data = nil
+	c.updatePopup()
+	state, _, _ = user32.NewProc("GetMenuState").Call(models, 1000, 0)
+	if state&3 == 0 || state&8 != 0 {
+		t.Fatal("offline model remains selectable or checked")
 	}
 }

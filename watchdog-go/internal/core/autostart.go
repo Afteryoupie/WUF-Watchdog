@@ -3,7 +3,6 @@ package core
 
 import (
 	"context"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -61,26 +60,11 @@ func validateManagementRequest(w http.ResponseWriter, r *http.Request, allowExte
 	return true
 }
 
-func (a *API) serveAutostart(w http.ResponseWriter, r *http.Request) {
-	w.Header().Del("Access-Control-Allow-Origin")
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != "GET" && r.Method != "POST" {
-		writeError(w, 405, "Use GET or POST")
-		return
-	}
-	if !validateManagementRequest(w, r, false) {
-		return
-	}
+func (a *API) serveAutostart(w http.ResponseWriter, r *http.Request, body map[string]any) {
 	var enabled *bool
 	if r.Method == "POST" {
-		media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if media != "application/json" {
-			writeError(w, 415, "Expected application/json")
-			return
-		}
-		body, err := readObject(w, r, 1024)
 		value, valid := body["enabled"].(bool)
-		if err != nil || !valid || len(body) != 1 {
+		if !valid {
 			writeError(w, 400, "Expected a boolean enabled value")
 			return
 		}

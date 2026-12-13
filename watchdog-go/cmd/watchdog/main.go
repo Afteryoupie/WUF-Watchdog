@@ -12,42 +12,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
 	"wuf-translate/watchdog-go/internal/control"
 	"wuf-translate/watchdog-go/internal/core"
+	"wuf-translate/watchdog-go/internal/launch"
 )
-
-// stripLegacyFlags drops removed Laya/Python CLI flags so upgraded launch.json
-// files and desktop shortcuts continue to start cleanly.
-func stripLegacyFlags(args []string) []string {
-	removed := map[string]bool{
-		"python": true, "rapid-mlx": true, "omlx": true,
-		"laya-python": true, "laya-root": true, "laya-model": true, "decision-port": true,
-	}
-	cleaned := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			cleaned = append(cleaned, args[i:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "-") {
-			trimmed := strings.TrimLeft(arg, "-")
-			name, _, hasValue := strings.Cut(trimmed, "=")
-			if removed[name] {
-				if !hasValue && i+1 < len(args) {
-					i++
-				}
-				continue
-			}
-		}
-		cleaned = append(cleaned, arg)
-	}
-	return cleaned
-}
 
 func run() error {
 	c, err := core.DefaultConfig()
@@ -58,7 +29,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	os.Args = append(os.Args[:1], stripLegacyFlags(os.Args[1:])...)
+	os.Args = append(os.Args[:1], launch.StripLegacyFlags(os.Args[1:])...)
 	listen := flag.String("listen", "127.0.0.1:8080", "loopback API address")
 	dashboard := flag.String("dashboard", filepath.Join(filepath.Dir(executable), "resources", "dashboard.html"), "packaged dashboard resource")
 	flag.StringVar(&c.ModelsDir, "models-dir", c.ModelsDir, "absolute model directory")
@@ -80,11 +51,6 @@ func run() error {
 	if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		return errors.New("API must listen on loopback")
 	}
-	manager, err := core.NewManager(c)
-	if err != nil {
-		return err
-	}
-	defer manager.Stop()
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
@@ -103,6 +69,10 @@ func run() error {
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		log.Printf("dashboard resource is not installed: %s", *dashboard)
+	}
+	manager, err := core.NewManager(c)
+	if err != nil {
+		return err
 	}
 	api := core.NewAPI(manager, string(template), address.Port)
 	api.Autostart = func(ctx context.Context, enabled *bool) (control.AutostartStatus, error) {

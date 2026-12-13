@@ -24,6 +24,7 @@ type Snapshot struct {
 	Status           string  `json:"status"`
 	CurrentModel     string  `json:"current_model"`
 	CurrentModelID   string  `json:"current_model_id"`
+	CurrentModelPath string  `json:"current_model_path,omitempty"`
 	BackendType      string  `json:"backend_type"`
 	IsTranslation    bool    `json:"is_translation"`
 	IdleTimeout      int     `json:"idle_timeout"`
@@ -43,7 +44,7 @@ type Manager struct {
 	cancel                     context.CancelFunc
 	models                     []Model
 	current                    Model
-	lastSavedID                string
+	lastSaved                  savedModel
 	modelsDirMtime             time.Time
 	proc                       *child
 	starting, ready, autoSleep bool
@@ -79,11 +80,22 @@ func NewManager(c Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	last, err := LoadLastModel(c.DataDir)
+	last, err := loadSelection(c.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("read last model: %w", err)
 	}
-	return managerForModels(c, models, last), nil
+	m := managerForModels(c, models, last.ID)
+	// The saved path only disambiguates an existing catalog entry.
+	if last.Path != "" {
+		for _, model := range models {
+			if model.ID == last.ID && model.Path == last.Path {
+				m.current = model
+				break
+			}
+		}
+	}
+	m.lastSaved = last
+	return m, nil
 }
 
 func managerForModels(c Config, models []Model, last string) *Manager {
@@ -102,7 +114,6 @@ func managerForModels(c Config, models []Model, last string) *Manager {
 		ctx: ctx, cancel: cancel, autoSleep: true, lastActive: time.Now(), client: client}
 	if model, ok := FindModel(models, last); last != "" && ok {
 		m.current = model
-		m.lastSavedID = last
 	} else if len(models) > 0 {
 		m.current = models[0]
 	}
@@ -175,48 +186,39 @@ func (m *Manager) acquire(ctx context.Context, wait bool) error {
 	if m.ctx.Err() != nil {
 		return ErrStopped
 	}
-	if !wait {
+	if wait {
 		select {
 		case m.gate <- struct{}{}:
-			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-m.ctx.Done():
+			return ErrStopped
+		}
+	} else {
+		select {
+		case m.gate <- struct{}{}:
 		default:
 			return ErrBusy
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, m.cfg.QueueTimeout)
-	defer cancel()
-	select {
-	case m.gate <- struct{}{}:
-		if m.ctx.Err() != nil {
-			<-m.gate
-			return ErrStopped
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-m.ctx.Done():
+	// Cancellation and gate availability can be selected simultaneously.
+	if err := ctx.Err(); err != nil {
+		m.release()
+		return err
+	}
+	if m.ctx.Err() != nil {
+		m.release()
 		return ErrStopped
 	}
+	return nil
 }
 
 func (m *Manager) release() { <-m.gate }
 
-// The gate protects lifecycle changes and admission, not response streaming.
-// changed is closed under mu when a response releases its model lease.
-func (m *Manager) waitForChange(ctx context.Context, changed <-chan struct{}) error {
-	select {
-	case <-m.ctx.Done():
-		return ErrStopped
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-changed:
-		return nil
-	}
-}
-
-func (m *Manager) acquireIdle(ctx context.Context, wait bool) error {
-	ctx, cancel := context.WithTimeout(ctx, m.cfg.QueueTimeout)
-	defer cancel()
+// A nil alias requires an idle backend for lifecycle operations. A request
+// can share the current backend up to its limit. Only releases can decrease
+// active while we hold the gate, so capture the wakeup before checking capacity.
+func (m *Manager) admit(ctx context.Context, wait bool, alias *string) error {
 	for {
 		if err := m.acquire(ctx, wait); err != nil {
 			return err
@@ -224,15 +226,28 @@ func (m *Manager) acquireIdle(ctx context.Context, wait bool) error {
 		m.mu.Lock()
 		active, changed := m.active, m.changed
 		m.mu.Unlock()
-		if active == 0 {
+		if alias != nil {
+			err := m.selectModel(*alias)
+			if err == nil {
+				return nil
+			}
+			if err != ErrBusy {
+				m.release()
+				return err
+			}
+		} else if active == 0 {
 			return nil
 		}
 		m.release()
 		if !wait {
 			return ErrBusy
 		}
-		if err := m.waitForChange(ctx, changed); err != nil {
-			return err
+		select {
+		case <-m.ctx.Done():
+			return ErrStopped
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
 		}
 	}
 }
@@ -354,14 +369,18 @@ func (m *Manager) wakeLocked(ctx context.Context) error {
 			default:
 			}
 			m.ready, m.lastActive = true, time.Now()
-			needSave := m.lastSavedID != model.ID
+			selection := savedModel{ID: model.ID}
+			if filepath.IsAbs(model.Path) {
+				selection.Path = model.Path
+			}
+			needSave := m.lastSaved != selection
 			m.mu.Unlock()
 			if needSave {
-				if err := SaveLastModel(m.cfg.DataDir, model.ID); err != nil {
+				if err := selection.save(m.cfg.DataDir); err != nil {
 					return errors.Join(fmt.Errorf("save last model: %w", err), m.stopModel())
 				}
 				m.mu.Lock()
-				m.lastSavedID = model.ID
+				m.lastSaved = selection
 				m.mu.Unlock()
 			}
 			return nil
@@ -375,7 +394,9 @@ func (m *Manager) wakeLocked(ctx context.Context) error {
 }
 
 func (m *Manager) Wake(ctx context.Context) error {
-	if err := m.acquireIdle(ctx, true); err != nil {
+	queue, cancel := context.WithTimeout(ctx, m.cfg.QueueTimeout)
+	defer cancel()
+	if err := m.admit(queue, true, nil); err != nil {
 		return err
 	}
 	defer m.release()
@@ -383,7 +404,7 @@ func (m *Manager) Wake(ctx context.Context) error {
 }
 
 func (m *Manager) Sleep(ctx context.Context) error {
-	if err := m.acquireIdle(ctx, false); err != nil {
+	if err := m.admit(ctx, false, nil); err != nil {
 		return err
 	}
 	defer m.release()
@@ -391,17 +412,24 @@ func (m *Manager) Sleep(ctx context.Context) error {
 }
 
 func (m *Manager) selectModel(alias string) error {
-	if alias == "" || alias == "default" {
-		return nil
-	}
 	m.mu.Lock()
-	model, ok := FindModel(m.models, alias)
-	changed := ok && model.ID != m.current.ID
+	current, models, active := m.current, m.models, m.active
 	m.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrUnknownModel, alias)
+	model := current
+	if alias != "" && alias != "default" {
+		var ok bool
+		model, ok = FindModel(models, alias)
+		if !ok {
+			return fmt.Errorf("%w: %s", ErrUnknownModel, alias)
+		}
 	}
-	if changed {
+	if active >= modelConcurrency(current) {
+		return ErrBusy
+	}
+	if model.ID != current.ID || model.Path != current.Path || model.Type != current.Type {
+		if active > 0 {
+			return ErrBusy
+		}
 		if err := m.stopModel(); err != nil {
 			return err
 		}
@@ -413,7 +441,7 @@ func (m *Manager) selectModel(alias string) error {
 }
 
 func (m *Manager) Switch(ctx context.Context, alias string) error {
-	if err := m.acquireIdle(ctx, false); err != nil {
+	if err := m.admit(ctx, false, nil); err != nil {
 		return err
 	}
 	defer m.release()
@@ -429,35 +457,7 @@ func (m *Manager) Switch(ctx context.Context, alias string) error {
 func (m *Manager) WithModel(ctx context.Context, alias string, send func(context.Context, Model) error) error {
 	queue, cancelQueue := context.WithTimeout(ctx, m.cfg.QueueTimeout)
 	defer cancelQueue()
-	var model Model
-	for {
-		if err := m.acquire(queue, true); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		model = m.current
-		same := alias == "" || alias == "default"
-		if !same {
-			target, ok := FindModel(m.models, alias)
-			if !ok {
-				m.mu.Unlock()
-				m.release()
-				return fmt.Errorf("%w: %s", ErrUnknownModel, alias)
-			}
-			same = target.ID == model.ID
-		}
-		active, changed := m.active, m.changed
-		m.mu.Unlock()
-		if active == 0 || (same && active < modelConcurrency(model)) {
-			break
-		}
-		m.release()
-		if err := m.waitForChange(queue, changed); err != nil {
-			return err
-		}
-	}
-	if err := m.selectModel(alias); err != nil {
-		m.release()
+	if err := m.admit(queue, true, &alias); err != nil {
 		return err
 	}
 	if err := m.wakeLocked(queue); err != nil {
@@ -475,7 +475,7 @@ func (m *Manager) WithModel(ctx context.Context, alias string, send func(context
 	m.mu.Lock()
 	m.active++
 	m.requests++
-	model = m.current
+	model := m.current
 	m.mu.Unlock()
 	m.release()
 	cancelQueue()
@@ -511,15 +511,28 @@ func (m *Manager) Refresh() error {
 	defer m.mu.Unlock()
 	m.models = models
 	m.modelsDirMtime = mtime
-	if m.current.ID == "" && len(models) > 0 {
-		m.current = models[0]
+	// Refresh display keys even during a lease, without changing backend identity.
+	var fallback Model
+	for i, model := range models {
+		if i == 0 || fallback.ID != m.current.ID && model.ID == m.current.ID {
+			fallback = model
+		}
+		if model.ID == m.current.ID && model.Path == m.current.Path && model.Type == m.current.Type {
+			m.current.SwitchKey = model.SwitchKey
+			return nil
+		}
+	}
+	if m.proc == nil && m.active == 0 && len(m.gate) == 0 {
+		m.current = fallback
+	} else if fallback.ID == m.current.ID {
+		m.current.SwitchKey = m.current.Path
 	}
 	return nil
 }
 
 // CheckIdle is driven by the server's owned ticker; no hidden goroutine.
 func (m *Manager) CheckIdle() error {
-	if err := m.acquireIdle(context.Background(), false); err != nil {
+	if err := m.admit(context.Background(), false, nil); err != nil {
 		if errors.Is(err, ErrBusy) || errors.Is(err, ErrStopped) {
 			return nil
 		}
@@ -537,12 +550,19 @@ func (m *Manager) CheckIdle() error {
 }
 
 func (m *Manager) Snapshot() Snapshot {
+	s := m.snapshot()
+	s.Models = append([]Model{}, s.Models...)
+	return s
+}
+
+// snapshot borrows the immutable catalog. Refresh replaces the entire slice.
+func (m *Manager) snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := Snapshot{Status: "sleeping", CurrentModel: m.current.Name, CurrentModelID: m.current.ID,
+	s := Snapshot{Status: "sleeping", CurrentModel: m.current.Name, CurrentModelID: m.current.ID, CurrentModelPath: m.current.SwitchKey,
 		BackendType: m.current.Type, IsTranslation: m.current.IsTranslation, IdleTimeout: m.current.IdleTimeout,
 		AutoSleepEnabled: m.autoSleep, ActiveRequests: m.active, RequestCount: m.requests,
-		Models: append([]Model{}, m.models...)}
+		Models: m.models}
 	alive := false
 	if m.proc != nil {
 		select {

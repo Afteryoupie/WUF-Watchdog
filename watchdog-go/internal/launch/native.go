@@ -85,6 +85,30 @@ func WriteMessage(writer io.Writer, payload any) error {
 	return nil
 }
 
+// StripLegacyFlags keeps both launch.json and direct CLI upgrades compatible.
+// A standalone -- terminates option processing.
+func StripLegacyFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return append(out, args[i:]...)
+		}
+		if strings.HasPrefix(arg, "-") {
+			name, _, joined := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			switch name {
+			case "laya-root", "laya-model", "laya-python", "python", "rapid-mlx", "omlx", "decision-port":
+				if !joined {
+					i++
+				}
+				continue
+			}
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
 func LoadConfig(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -105,26 +129,8 @@ func LoadConfig(path string) (Config, error) {
 		return filepath.Join(root, value)
 	}
 	c.Core, c.Tray = resolve(c.Core), resolve(c.Tray)
-	legacyFlags := map[string]bool{
-		"--laya-root": true, "--laya-model": true, "--laya-python": true,
-		"--python": true, "--rapid-mlx": true, "--omlx": true, "--decision-port": true,
-	}
-	filterLegacy := func(args []string) []string {
-		out := make([]string, 0, len(args))
-		for i := 0; i < len(args); i++ {
-			name, _, joined := strings.Cut(args[i], "=")
-			if legacyFlags[name] {
-				if !joined && i+1 < len(args) {
-					i++
-				}
-				continue
-			}
-			out = append(out, args[i])
-		}
-		return out
-	}
-	c.Arguments = filterLegacy(c.Arguments)
-	c.TrayArguments = filterLegacy(c.TrayArguments)
+	c.Arguments = StripLegacyFlags(c.Arguments)
+	c.TrayArguments = StripLegacyFlags(c.TrayArguments)
 	// Only documented path flags are bundle-relative; other arguments remain literal.
 	pathFlags := map[string]bool{
 		"--dashboard": true, "--models-dir": true, "--llama": true, "--k2-llama": true, "--fm": true, "--apple-api": true,
@@ -133,6 +139,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	for _, args := range [][]string{c.Arguments, c.TrayArguments} {
 		for i := 0; i < len(args); i++ {
+			if args[i] == "--" {
+				break
+			}
 			name, value, joined := strings.Cut(args[i], "=")
 			if !pathFlags[name] {
 				continue
@@ -207,6 +216,16 @@ type Health struct {
 	State   string `json:"llm_status"`
 }
 
+// ReadReply requires exactly one JSON document within the response limit.
+// A limited decoder alone can accept a valid prefix of an oversized reply.
+func ReadReply(body io.ReadCloser, limit int64, dest any) error {
+	data, err := io.ReadAll(http.MaxBytesReader(nil, body, limit))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dest)
+}
+
 func Probe(ctx context.Context, baseURL string) (Health, error) {
 	request, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/api/health", nil)
 	if err != nil {
@@ -219,7 +238,7 @@ func Probe(ctx context.Context, baseURL string) (Health, error) {
 	}
 	defer response.Body.Close()
 	var health Health
-	if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&health) != nil || health.Status != "ok" || health.Service != "wuf-translate" || health.Version != 1 || health.PID <= 0 {
+	if response.StatusCode != 200 || ReadReply(response.Body, 65536, &health) != nil || health.Status != "ok" || health.Service != "wuf-translate" || health.Version != 1 || health.PID <= 0 {
 		return health, ErrWrongService
 	}
 	return health, nil

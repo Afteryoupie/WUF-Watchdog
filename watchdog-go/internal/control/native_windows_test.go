@@ -24,6 +24,8 @@ import (
 	"wuf-translate/watchdog-go/internal/launch"
 )
 
+var registry = syscall.NewLazyDLL("advapi32.dll")
+
 func testRunKey(t *testing.T) string {
 	t.Helper()
 	var id [16]byte
@@ -166,4 +168,25 @@ func TestControlHelper(t *testing.T) {
 	if !errors.Is(err, http.ErrServerClosed) {
 		os.Exit(3)
 	}
+}
+
+func FuzzRegistryOwnership(f *testing.F) {
+	f.Add("模型", true)
+	f.Add("old", false)
+	f.Fuzz(func(t *testing.T, suffix string, enable bool) {
+		if len(suffix) > 512 {
+			return
+		}
+		key := testRunKey(t)
+		foreign := "foreign-" + strings.ToValidUTF8(strings.ReplaceAll(suffix, "\x00", ""), "?")
+		if err := setAutostart(key, foreign, "", true); err != nil {
+			t.Fatal(err)
+		}
+		if err := setAutostart(key, "ours", "previous", enable); err == nil {
+			t.Fatal("foreign entry accepted")
+		}
+		if got, found, err := readAutostart(key); err != nil || !found || got != foreign {
+			t.Fatal(got, found, err)
+		}
+	})
 }

@@ -3,6 +3,8 @@ package core
 
 import (
 	"context"
+	"fmt"
+	"mime"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -229,4 +231,36 @@ func TestManagementEndpointsRejectCrossOriginAndPreserveValidCallers(t *testing.
 	if stopW.Code != 200 {
 		t.Fatalf("desktop /api/stop = %d", stopW.Code)
 	}
+}
+
+func FuzzSettingsBoundary(f *testing.F) {
+	f.Add(false, false, uint16(0), "application/json; invalid")
+	f.Add(true, false, uint16(0), "application/json")
+	f.Add(false, false, uint16(1025), "application/json")
+	f.Fuzz(func(t *testing.T, enable, foreign bool, padding uint16, contentType string) {
+		if len(contentType) > 2048 {
+			return
+		}
+		body := strings.Repeat(" ", int(padding)%2048) + fmt.Sprintf(`{"enabled":%t}`, enable)
+		media, _, err := mime.ParseMediaType(contentType)
+		allowed := !foreign && err == nil && media == "application/json" && len(body) <= 1024
+		calls := 0
+		a := &API{Autostart: func(_ context.Context, enabled *bool) (control.AutostartStatus, error) {
+			calls++
+			if enabled == nil || *enabled != enable {
+				t.Fatal("lost desired value")
+			}
+			return control.AutostartStatus{}, nil
+		}}
+		r := httptest.NewRequest("POST", "http://localhost/api/autostart", strings.NewReader(body))
+		if foreign {
+			r.Header.Set("Origin", "https://example.com")
+		}
+		r.Header.Set("Content-Type", contentType)
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		if (w.Code == 200) != allowed || (calls == 1) != allowed || calls > 1 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(w.Code, calls, allowed)
+		}
+	})
 }

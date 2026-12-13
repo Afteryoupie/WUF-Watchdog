@@ -563,7 +563,7 @@ dialog .actions {
 let currentData=__INITIAL_STATE_JSON__;
 let autostartState=null,autostartBusy=false,setupData=null;
 let busy=false,connected=true,stopped=false,toastTimer,modelKey='';
-let statusRequest=null;
+let statusRequest=null,statusTag='';
 const $=id=>document.getElementById(id);
 function toast(message,error=false){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').className='toast'+(error?' error':'');$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,4500)}
 function setConnection(ok){connected=ok;$('connection').className='connection'+(ok?'':' offline');$('connection-label').textContent=ok?'本機服務已連線':'連線中斷 · 正在重試';updateDog();setButtons()}
@@ -571,7 +571,7 @@ function setButtons(){$('btn-autostart').disabled=autostartBusy||!autostartState
 function updateUI(data){currentData=data;const s=data.status,auto=data.auto_sleep_enabled!==false,t=Number(data.idle_timeout)||0;const names={running:data.active_requests>0?'運行中':'準備就緒',starting:'載入中',sleeping:'休眠待命'};$('cur-model').textContent=data.current_model||'尚未選擇模型';const m=(data.models||[]).find(m=>m.id===data.current_model_id);$('cur-type').textContent=m?String(m.type).toUpperCase()+' / 本機推論引擎':'本機推論引擎';$('cur-status').textContent=names[s]||'狀態未知';$('cur-status').style.color=s==='running'?'var(--green)':'var(--muted)';$('cur-strategy').textContent=auto&&t>0?`${t/60} 分鐘後休眠`:'保持常駐';$('strategy-detail').textContent=auto&&t>0?'閒置時自動釋放資源':'模型保持載入，隨時回應';$('btn-toggle-auto').setAttribute('aria-checked',String(auto));updateCountdown();renderModels(data.models||[]);$('last-updated').textContent='最近同步 '+new Date().toLocaleTimeString('zh-TW',{hour12:false});setButtons()}
 function updateDog(){const s=currentData.status;const awake=['running','starting'].includes(s);const active=s==='running'&&currentData.active_requests>0;$('dog-state').setAttribute('href','#dog-'+(!connected||stopped||!awake?'sleeping':active?'running':'ready'))}
 function updateCountdown(){updateDog();$('hero-state').textContent=!connected?'暫時離線。':currentData.status==='running'?'一切就緒。':currentData.status==='starting'?'正在準備。':'隨時待命。';$('status-detail').textContent=!connected?'連線中斷，顯示最後同步狀態':currentData.status==='running'?(currentData.auto_sleep_enabled!==false&&currentData.idle_timeout>0?`閒置倒數 ${Math.max(0,currentData.idle_remaining||0)} 秒`:'等待下一次請求'):currentData.status==='starting'?'正在準備模型，請稍候':'需要時，自動喚醒'}
-function renderModels(models){const key=JSON.stringify([models,currentData.current_model_id,currentData.current_model,currentData.status]);if(key===modelKey)return;modelKey=key;const focusId=document.activeElement?.dataset.modelId;$('models-count').textContent=String(models.length).padStart(2,'0')+' ENGINES';$('model-list').replaceChildren();if(!models.length){const p=document.createElement('p');p.className='empty';p.textContent='尚未找到可用模型。請檢查模型設定後重新整理。';$('model-list').append(p)}models.forEach((m,i)=>{const selected=m.id===currentData.current_model_id||m.name===currentData.current_model;const b=document.createElement('button');b.className='model'+(selected?' active':'');b.dataset.modelId=m.id;b.setAttribute('aria-pressed',String(selected));const index=document.createElement('span');index.className='model-index';index.textContent=String(i+1).padStart(2,'0');const copy=document.createElement('span');copy.className='model-copy';const name=document.createElement('span');name.className='model-name';name.textContent=m.name;const meta=document.createElement('span');meta.className='model-meta';const type=document.createElement('span');type.className='type';type.textContent=String(m.type||'local').toUpperCase();const policy=document.createElement('span');policy.textContent=m.idle_timeout>0?`${Math.round(m.idle_timeout/60)} 分鐘休眠`:'常駐';meta.append(type,policy);copy.append(name,meta);const state=document.createElement('span');state.className='model-state';state.textContent=selected?(currentData.status==='running'?'執行中 ↗':currentData.status==='starting'?'載入中…':'已選定'):'載入 ↗';b.append(index,copy,state);b.addEventListener('click',()=>action('switch?model='+encodeURIComponent(m.id),`切換至 ${m.name}`));$('model-list').append(b);if(focusId===m.id)b.focus()})}
+function renderModels(models){const key=JSON.stringify([models,currentData.current_model_id,currentData.current_model_path,currentData.current_model,currentData.status]);if(key===modelKey)return;modelKey=key;const focusId=document.activeElement?.dataset.modelId;$('models-count').textContent=String(models.length).padStart(2,'0')+' ENGINES';$('model-list').replaceChildren();if(!models.length){const p=document.createElement('p');p.className='empty';p.textContent='尚未找到可用模型。請檢查模型設定後重新整理。';$('model-list').append(p)}models.forEach((m,i)=>{const id=m.switch_key||m.id,selected=id===(currentData.current_model_path||currentData.current_model_id);const b=document.createElement('button');b.className='model'+(selected?' active':'');b.dataset.modelId=id;b.title=id;b.setAttribute('aria-pressed',String(selected));const index=document.createElement('span');index.className='model-index';index.textContent=String(i+1).padStart(2,'0');const copy=document.createElement('span');copy.className='model-copy';const name=document.createElement('span');name.className='model-name';name.textContent=m.switch_key||m.name;const meta=document.createElement('span');meta.className='model-meta';const type=document.createElement('span');type.className='type';type.textContent=String(m.type||'local').toUpperCase();const policy=document.createElement('span');policy.textContent=m.idle_timeout>0?`${Math.round(m.idle_timeout/60)} 分鐘休眠`:'常駐';meta.append(type,policy);copy.append(name,meta);const state=document.createElement('span');state.className='model-state';state.textContent=selected?(currentData.status==='running'?'執行中 ↗':currentData.status==='starting'?'載入中…':'已選定'):'載入 ↗';b.append(index,copy,state);b.addEventListener('click',()=>action('switch?model='+encodeURIComponent(id),`切換至 ${m.name}`));$('model-list').append(b);if(focusId===id)b.focus()})}
 async function fetchStatus(manual=false){
   if(stopped||(statusRequest&&(!manual||statusRequest.manual)))return;
   // A manual refresh takes precedence over a poll that is already in flight.
@@ -582,12 +582,17 @@ async function fetchStatus(manual=false){
     syncAutostart();
   }
   try{
-    const res=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+    const headers=!manual&&statusTag?{'If-None-Match':statusTag}:{};
+    const res=await fetch('/api/status',{headers,cache:'no-store',signal:AbortSignal.timeout(5000)});
+    if(stopped||statusRequest!==request)return;
+    if(res.status===304&&headers['If-None-Match']){setConnection(true);updateCountdown();return}
     if(!res.ok)throw Error('HTTP '+res.status);
     const data=await res.json();
     if(stopped||statusRequest!==request)return;
     setConnection(true);
     updateUI(data);
+    // Running snapshots have a locally changing countdown.
+    statusTag=data.status==='sleeping'?res.headers.get('ETag'):'';
     if(manual)toast('狀態與模型清單已更新');
   }catch(e){
     if(stopped||statusRequest!==request)return;

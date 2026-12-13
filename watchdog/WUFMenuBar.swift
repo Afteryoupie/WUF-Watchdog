@@ -144,7 +144,7 @@ class WUFMenuBarController: NSObject, NSMenuDelegate {
                 self.isConnected = true
                 self.currentStatus = status
                 self.currentModel = json["current_model"] as? String ?? "尚未選擇模型"
-                self.currentModelId = json["current_model_id"] as? String ?? ""
+                self.currentModelId = json["current_model_path"] as? String ?? json["current_model_id"] as? String ?? ""
                 self.idleTimeout = json["idle_timeout"] as? Int ?? 0
                 self.idleDeadline = ProcessInfo.processInfo.systemUptime + Double(json["idle_remaining"] as? Int ?? 0)
                 self.activeRequests = json["active_requests"] as? Int ?? 0
@@ -215,8 +215,9 @@ class WUFMenuBarController: NSObject, NSMenuDelegate {
             guard let name = model["name"] as? String, let id = model["id"] as? String else { continue }
             let item = NSMenuItem(title: name, action: #selector(modelSelected(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = id
+            item.representedObject = model["switch_key"] as? String ?? id
             item.toolTip = "點選即載入 · \(String(describing: model["type"] ?? "local").uppercased())"
+            if let path = model["switch_key"] as? String { item.toolTip = path; item.title = path }
             modelsMenu.addItem(item)
         }
         if modelsMenu.items.isEmpty {

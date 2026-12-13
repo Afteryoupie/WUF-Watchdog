@@ -5,9 +5,12 @@ package setup
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"wuf-translate/watchdog-go/internal/tooling"
 )
 
 func TestFindAppBundle(t *testing.T) {
@@ -66,16 +69,19 @@ func TestDarwinSetupLifecycle(t *testing.T) {
 		t.Fatalf("expected enabled autostart, got %+v", st)
 	}
 
-	if err := SetAutostart(exe, false); err != nil {
-		t.Fatalf("SetAutostart(false) failed: %v", err)
+	// HOME isolates files, but launchctl targets the real GUI login session.
+	bootouts := 0
+	bootout := func() error { bootouts++; return nil }
+	if err := tooling.InstallMac("disable-autostart", app, home, bootout); err != nil || bootouts != 1 {
+		t.Fatalf("disable-autostart: bootouts=%d err=%v", bootouts, err)
 	}
 	st = QueryStatus(context.Background(), exe, "")
 	if st.Autostart != "disabled" {
 		t.Fatalf("expected disabled autostart, got %+v", st)
 	}
 
-	if err := Uninstall(exe); err != nil {
-		t.Fatalf("Uninstall failed: %v", err)
+	if err := tooling.InstallMac("uninstall", app, home, bootout); err != nil || bootouts != 1 {
+		t.Fatalf("uninstall: bootouts=%d err=%v", bootouts, err)
 	}
 	st = QueryStatus(context.Background(), exe, "")
 	if st.NativeHost != "not_installed" {
@@ -119,4 +125,50 @@ func TestQueryFMModels(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzRegistrationStatus(f *testing.F) {
+	f.Add(uint8(0), uint8(1), uint8(2))
+	f.Add(uint8(1), uint8(1), uint8(1))
+	f.Fuzz(func(t *testing.T, chrome, edge, agent uint8) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		app := filepath.Join(home, "Watchdog.app")
+		path, browsers := tooling.MacRegistrationPaths(home)
+		manifest, _ := json.Marshal(tooling.HostManifest(app))
+		plist, err := tooling.Plist(tooling.LoginAgent(app))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write := func(p string, data []byte, mode uint8) {
+			switch mode % 4 {
+			case 0:
+				return
+			case 2:
+				data = data[:len(data)-3]
+			case 3:
+				data = []byte("{}")
+			}
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(browsers[0], manifest, chrome)
+		write(browsers[1], manifest, edge)
+		write(path, plist, agent)
+		st := QueryStatus(context.Background(), filepath.Join(app, "Contents", "MacOS", "app"), "")
+		want := "not_installed"
+		if chrome%4 == 1 && edge%4 == 1 {
+			want = "installed"
+		}
+		if chrome%4 > 1 || edge%4 > 1 {
+			want = "foreign"
+		}
+		if st.NativeHost != want || st.Autostart != []string{"disabled", "enabled", "foreign", "foreign"}[agent%4] {
+			t.Fatal(st, want, agent)
+		}
+	})
 }

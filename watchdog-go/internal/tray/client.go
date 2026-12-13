@@ -2,16 +2,19 @@
 package tray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"wuf-translate/watchdog-go/internal/core"
+	"wuf-translate/watchdog-go/internal/launch"
 	"wuf-translate/watchdog-go/internal/setup"
 )
 
@@ -73,23 +76,34 @@ func NewClient(baseURL string) *Client {
 	}}
 }
 
-func (c *Client) Status(ctx context.Context) (*Snapshot, error) {
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader, result any) (int, error) {
+	timeout := 1500 * time.Millisecond
+	if method == "POST" {
+		timeout = 180 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, "GET", c.BaseURL+"/api/status", nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+"/api/"+path, body)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	response, err := c.HTTP.Do(request)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return nil, fmt.Errorf("status HTTP %d", response.StatusCode)
+	defer resp.Body.Close()
+	if method == "GET" && resp.StatusCode != 200 {
+		return 0, fmt.Errorf("%s HTTP %d", path, resp.StatusCode)
 	}
+	return resp.StatusCode, launch.ReadReply(resp.Body, 1<<20, result)
+}
+
+func (c *Client) Status(ctx context.Context) (*Snapshot, error) {
 	var state Snapshot
-	if err := json.NewDecoder(http.MaxBytesReader(nil, response.Body, 1024*1024)).Decode(&state); err != nil {
+	if _, err := c.request(ctx, "GET", "status", nil, &state); err != nil {
 		return nil, err
 	}
 	if state.Status != "sleeping" && state.Status != "starting" && state.Status != "running" {
@@ -99,37 +113,17 @@ func (c *Client) Status(ctx context.Context) (*Snapshot, error) {
 }
 
 func (c *Client) Action(ctx context.Context, path string, query url.Values) error {
-	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-	endpoint := c.BaseURL + "/api/" + path
-	var bodyReader *strings.Reader
+	var body io.Reader
+	endpoint := path
 	if path == "setup" && query.Has("action") {
 		payload, err := json.Marshal(map[string]string{"action": query.Get("action")})
 		if err != nil {
 			return err
 		}
-		bodyReader = strings.NewReader(string(payload))
+		body = bytes.NewReader(payload)
 	} else if len(query) > 0 {
 		endpoint += "?" + query.Encode()
 	}
-	var request *http.Request
-	var err error
-	if bodyReader != nil {
-		request, err = http.NewRequestWithContext(ctx, "POST", endpoint, bodyReader)
-		if err == nil {
-			request.Header.Set("Content-Type", "application/json")
-		}
-	} else {
-		request, err = http.NewRequestWithContext(ctx, "POST", endpoint, nil)
-	}
-	if err != nil {
-		return err
-	}
-	response, err := c.HTTP.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
 	var result struct {
 		Status  string `json:"status"`
 		State   string `json:"state"`
@@ -138,10 +132,12 @@ func (c *Client) Action(ctx context.Context, path string, query url.Values) erro
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(nil, response.Body, 1024*1024)).Decode(&result); err != nil {
+	code, err := c.request(ctx, "POST", endpoint, body, &result)
+	if err != nil {
 		return err
 	}
-	if response.StatusCode != 200 || result.Status == "error" {
+	success := result.Status == "ok" || path == "stop" && result.Status == "stopped"
+	if code != 200 || !success {
 		message := result.Error.Message
 		if message == "" {
 			message = result.Message
@@ -155,22 +151,8 @@ func (c *Client) Action(ctx context.Context, path string, query url.Values) erro
 }
 
 func (c *Client) Setup(ctx context.Context) (*setup.Status, error) {
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, "GET", c.BaseURL+"/api/setup", nil)
-	if err != nil {
-		return nil, err
-	}
-	response, err := c.HTTP.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return nil, fmt.Errorf("setup HTTP %d", response.StatusCode)
-	}
 	var st setup.Status
-	if err := json.NewDecoder(http.MaxBytesReader(nil, response.Body, 1024*1024)).Decode(&st); err != nil {
+	if _, err := c.request(ctx, "GET", "setup", nil, &st); err != nil {
 		return nil, err
 	}
 	return &st, nil

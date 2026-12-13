@@ -20,30 +20,35 @@ func Projector(c Config, model Model) string {
 	}
 	// A nested model directory identifies its projector. For loose weights,
 	// require the model ID in the projector name instead of taking any mmproj.
-	entries, err := os.ReadDir(filepath.Dir(model.Path))
+	dir := filepath.Dir(model.Path)
+	loose := dir == filepath.Clean(c.ModelsDir)
+	id := strings.ToLower(model.ID)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return ""
 	}
 	for _, entry := range entries {
 		name := strings.ToLower(entry.Name())
-		if filepath.Clean(filepath.Dir(model.Path)) == filepath.Clean(c.ModelsDir) &&
-			!strings.Contains(name, strings.ToLower(model.ID)) {
+		if !strings.Contains(name, "mmproj") || !strings.HasSuffix(name, ".gguf") || loose && !strings.Contains(name, id) {
 			continue
 		}
-		if !entry.IsDir() && strings.Contains(name, "mmproj") && strings.HasSuffix(name, ".gguf") {
-			return filepath.Join(filepath.Dir(model.Path), entry.Name())
+		path := filepath.Join(dir, entry.Name())
+		if mode, err := entryMode(entry, path); err == nil && mode.IsRegular() {
+			return path
 		}
 	}
 	return ""
 }
 
-func ContextSize(c Config, model Model) int {
+func contextSize(c Config, model Model, projector string) int {
 	var modelMiB int64 = 6000
 	if info, err := os.Stat(model.Path); err == nil && !info.IsDir() {
 		modelMiB = info.Size() / (1024 * 1024)
 	}
-	if info, err := os.Stat(Projector(c, model)); err == nil {
-		modelMiB += info.Size() / (1024 * 1024)
+	if projector != "" {
+		if info, err := os.Stat(projector); err == nil {
+			modelMiB += info.Size() / (1024 * 1024)
+		}
 	}
 	remaining := max(int64(1000), c.VRAMMiB-1536) - modelMiB
 	lower := strings.ToLower(model.Name)
@@ -67,7 +72,6 @@ func ContextSize(c Config, model Model) int {
 // Command returns argv directly; no shell parsing, .bat or .command involved.
 func Command(c Config, model Model) ([]string, error) {
 	port := strconv.Itoa(c.InternalPort)
-	ctx := strconv.Itoa(ContextSize(c, model))
 	var argv []string
 	switch model.Type {
 	case "gguf":
@@ -77,10 +81,12 @@ func Command(c Config, model Model) ([]string, error) {
 			argv = []string{c.Binaries.K2Llama, "-m", model.Path, "--host", "127.0.0.1", "--port", port,
 				"-c", "16384", "-np", parallel, "-ngl", "99", "--jinja", "--no-webui"}
 		} else {
+			projector := Projector(c, model)
+			ctx := strconv.Itoa(contextSize(c, model, projector))
 			argv = []string{c.Binaries.Llama, "--model", model.Path, "--host", "127.0.0.1", "--port", port,
 				"--ctx-size", ctx, "--parallel", parallel, "--n-gpu-layers", "99", "--batch-size", "512", "--ubatch-size", "512",
 				"--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"}
-			if projector := Projector(c, model); projector != "" {
+			if projector != "" {
 				argv = append(argv, "--mmproj", projector)
 			}
 		}

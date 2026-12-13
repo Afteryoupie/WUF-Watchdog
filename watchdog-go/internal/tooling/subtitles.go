@@ -3,21 +3,25 @@ package tooling
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Subtitle struct {
@@ -45,7 +49,11 @@ func subtitleTime(text string) (int64, error) {
 		}
 		seconds = seconds*60 + n
 	}
-	return int64(seconds*1000 + 0.5), nil
+	ms := seconds*1000 + 0.5
+	if !(ms >= 0 && ms < 1<<63) {
+		return 0, errors.New("invalid subtitle timestamp")
+	}
+	return int64(ms), nil
 }
 
 func ParseSubtitles(data []byte) ([]Subtitle, error) {
@@ -69,7 +77,11 @@ func ParseSubtitles(data []byte) ([]Subtitle, error) {
 				text.WriteString(s.Text)
 			}
 			if clean := cleanSubtitle(text.String()); clean != "" {
-				entries = append(entries, Subtitle{event.Start, event.Start + max(event.Duration, 200), clean})
+				duration := max(event.Duration, 200)
+				if event.Start < 0 || event.Start > math.MaxInt64-duration {
+					return nil, errors.New("invalid subtitle interval")
+				}
+				entries = append(entries, Subtitle{event.Start, event.Start + duration, clean})
 			}
 		}
 	} else {
@@ -109,8 +121,10 @@ func ParseSubtitles(data []byte) ([]Subtitle, error) {
 			}
 		}
 	}
+	// Roll-up compares adjacent cues. Keep file order for simultaneous speakers.
+	slices.SortStableFunc(entries, func(a, b Subtitle) int { return cmp.Compare(a.StartMS, b.StartMS) })
 	// WebVTT roll-up repeats the previous line in the next cue. Keep only new speech.
-	var result []Subtitle
+	result := entries[:0]
 	previous := ""
 	var previousEnd int64
 	for _, entry := range entries {
@@ -135,21 +149,40 @@ func ParseSubtitles(data []byte) ([]Subtitle, error) {
 
 func MergeSubtitles(entries []Subtitle) []Subtitle {
 	var merged []Subtitle
+	var text strings.Builder
+	var words int
+	var end rune
 	for _, entry := range entries {
-		if len(merged) == 0 {
-			merged = append(merged, entry)
-			continue
+		count := 0
+		for range strings.FieldsSeq(entry.Text) {
+			count++
 		}
-		last := &merged[len(merged)-1]
-		runes := []rune(strings.TrimSpace(last.Text))
-		punct := len(runes) > 0 && strings.ContainsRune(".!?。！？…", runes[len(runes)-1])
-		if punct || len(strings.Fields(last.Text))+len(strings.Fields(entry.Text)) > 30 || entry.StartMS-last.EndMS >= 2500 {
-			last.EndMS = min(last.EndMS, entry.StartMS)
-			merged = append(merged, entry)
-		} else {
-			last.Text += " " + entry.Text
-			last.EndMS = max(last.EndMS, entry.EndMS)
+		if len(merged) > 0 {
+			last := &merged[len(merged)-1]
+			if strings.ContainsRune(".!?。！？…", end) || words+count > 30 || entry.StartMS-last.EndMS >= 2500 {
+				// Simultaneous speakers may overlap. Never clip a cue to zero.
+				if entry.StartMS > last.StartMS {
+					last.EndMS = min(last.EndMS, entry.StartMS)
+				}
+				text.Reset()
+				words, end = 0, 0
+			} else {
+				if text.Len() == 0 {
+					text.WriteString(last.Text)
+				}
+				text.WriteByte(' ')
+				text.WriteString(entry.Text)
+				last.Text = text.String()
+				last.EndMS = max(last.EndMS, entry.EndMS)
+			}
 		}
+		if text.Len() == 0 {
+			merged = append(merged, entry)
+		}
+		if trimmed := strings.TrimSpace(entry.Text); trimmed != "" {
+			end, _ = utf8.DecodeLastRuneInString(trimmed)
+		}
+		words += count
 	}
 	return merged
 }
@@ -299,7 +332,7 @@ func RunSubtitleDiagnostic(ctx context.Context, options SubtitleOptions) error {
 					FinishReason string `json:"finish_reason"`
 				} `json:"choices"`
 			}
-			raw, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+			raw, readErr := io.ReadAll(http.MaxBytesReader(nil, response.Body, 4<<20))
 			response.Body.Close()
 			if readErr != nil {
 				err = readErr

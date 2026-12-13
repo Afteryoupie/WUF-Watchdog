@@ -287,17 +287,32 @@ func (c *failingWriteConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-func TestHTTPReverseProxyRetriesStaleKeepAliveOnPost(t *testing.T) {
+func TestHTTPReverseProxyRetriesStaleKeepAliveOnPost(t *testing.T) { checkReplay(t, "Hello", 42) }
+
+func FuzzReplay(f *testing.F) {
+	f.Add("你好", int64(9007199254740993))
+	f.Fuzz(func(t *testing.T, text string, seed int64) {
+		if len(text) > 4096 {
+			return
+		}
+		checkReplay(t, strings.ToValidUTF8(text, "�"), seed)
+	})
+}
+
+func checkReplay(t *testing.T, text string, seed int64) {
 	var upstreamCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
+		var payload struct {
+			Seed     int64
+			Messages []struct{ Content string }
+		}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("upstream decode failed: %v", err)
 			w.WriteHeader(400)
 			return
 		}
-		if payload["messages"] == nil {
-			t.Errorf("missing messages in replayed request: %#v", payload)
+		if payload.Seed != seed || len(payload.Messages) != 1 || payload.Messages[0].Content != text {
+			t.Errorf("changed seed or messages in replayed request: %#v", payload)
 		}
 		upstreamCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
@@ -323,7 +338,8 @@ func TestHTTPReverseProxyRetriesStaleKeepAliveOnPost(t *testing.T) {
 		return conn, nil
 	}
 
-	reqBody := `{"model":"default","messages":[{"role":"user","content":"Hello"}]}`
+	encoded, _ := json.Marshal(text)
+	reqBody := fmt.Sprintf(`{"model":"default","seed":%d,"messages":[{"role":"user","content":%s}]}`, seed, encoded)
 	code, resp := readJSON(t, "POST", address+"/v1/chat/completions", reqBody)
 	if code != 200 || resp["ok"] != true {
 		t.Fatalf("first request = (%d, %v)", code, resp)

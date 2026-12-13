@@ -2,13 +2,14 @@
 package tray
 
 import (
+	"cmp"
 	"fmt"
 	"time"
 )
 
 type panelView struct {
-	status, countdown, detail, model, primary, auto     string
-	progress                                            float64
+	status, countdown, detail, model, primary, auto            string
+	progress                                                   float64
 	ready, primaryEnabled, modelsEnabled, autoEnabled, checked bool
 }
 
@@ -57,4 +58,9 @@ func panelState(data *Snapshot, elapsed time.Duration, busy bool, feedback strin
 		v.detail = feedback
 	}
 	return v
+}
+
+func (v panelView) modelChoice(data *Snapshot, id string) (enabled, checked bool) {
+	checked = data != nil && id == cmp.Or(data.CurrentModelPath, data.CurrentModelID)
+	return v.modelsEnabled && !(checked && v.ready), checked
 }

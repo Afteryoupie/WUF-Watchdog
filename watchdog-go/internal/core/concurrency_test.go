@@ -161,3 +161,151 @@ func TestQueuedCancellationAndModelSwitchWaitForAllResponses(t *testing.T) {
 		t.Fatal("queued cancellation counted as inference")
 	}
 }
+
+// Enumerate every legal occupancy and all alias classes for the supported backends.
+func TestAdmissionStateSpace(t *testing.T) {
+	for _, backend := range []string{"apple", "apple-api", "gguf", "mlx", "omlx", "plamo-mlx"} {
+		limit := 4
+		if backend == "apple" || backend == "apple-api" {
+			limit = 1
+		}
+		current := Model{ID: "one", Name: "One", Type: backend, Path: "first"}
+		for _, other := range []Model{{ID: "two", Path: "second", Type: backend}, {ID: "one", Path: "second", Type: backend}, {ID: "one", Path: "first", Type: backend + "-replacement"}} {
+			for active := 0; active <= limit; active++ {
+				for _, alias := range []string{"", "default", "one", "One", "first", "second", "missing"} {
+					models := []Model{current, other}
+					if other.Path == current.Path {
+						models = []Model{other}
+					}
+					m := &Manager{models: models, current: current, active: active}
+					target := current
+					unknown := alias == "missing" || alias == "second" && other.Path == "first" || alias == "One" && other.Path == "first"
+					if alias == "second" || other.Path == "first" && (alias == "one" || alias == "first") {
+						target = other
+					}
+					err := m.selectModel(alias)
+					var want error
+					if unknown {
+						want = ErrUnknownModel
+					} else if active == limit || active > 0 && target != current {
+						want = ErrBusy
+					}
+					if want != nil {
+						target = current
+					}
+					if !errors.Is(err, want) || m.current != target || m.active != active {
+						t.Fatalf("backend=%s active=%d alias=%q other=%+v got=(%+v,%v) want=(%+v,%v)", backend, active, alias, other, m.current, err, target, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Cancel when select evaluates Done, after acquire's initial checks. Both the
+// gate and cancellation are ready before select chooses a case.
+type cancelAtSelect struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelAtSelect) Done() <-chan struct{} { c.cancel(); return c.Context.Done() }
+
+func TestCancelledGateCannotChangeSelection(t *testing.T) {
+	m := managerForModels(Config{}, []Model{{ID: "a"}, {ID: "b"}}, "")
+	defer m.cancel()
+	for range 64 {
+		ctx, cancel := context.WithCancel(context.Background())
+		alias := "b"
+		err := m.admit(cancelAtSelect{ctx, cancel}, true, &alias)
+		cancel()
+		if err == nil {
+			m.release()
+		}
+		if !errors.Is(err, context.Canceled) || m.current.ID != "a" || len(m.gate) != 0 {
+			t.Fatalf("cancelled admission selected %q, err=%v", m.current.ID, err)
+		}
+	}
+}
+
+// Check closure of the finite admission model. A pending request may retry
+// after any release. The scheduler and backend are outside this abstraction.
+func TestAdmissionTransitionClosure(t *testing.T) {
+	catalog := []Model{{ID: "a", Type: "apple"}, {ID: "b", Type: "gguf"}}
+	type state struct {
+		id     string
+		active int
+	}
+	initial := state{"a", 0}
+	pending := []state{initial}
+	seen := map[state]bool{}
+	limits := map[string]int{"a": 1, "b": 4}
+	for len(pending) > 0 {
+		s := pending[0]
+		pending = pending[1:]
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		if s.active < 0 || s.active > limits[s.id] {
+			t.Fatal("capacity violation", s)
+		}
+		if s.active > 0 {
+			pending = append(pending, state{s.id, s.active - 1})
+		}
+		for _, op := range []string{"a", "b", "default", "idle", "cancel", "unknown"} {
+			m := managerForModels(Config{}, catalog, s.id)
+			m.active = s.active
+			ctx, cancel := context.WithCancel(context.Background())
+			alias := op
+			target := &alias
+			next := s
+			var want error
+			switch op {
+			case "cancel":
+				cancel()
+				alias = "b"
+				want = context.Canceled
+			case "unknown":
+				want = ErrUnknownModel
+			case "idle":
+				target = nil
+				if s.active != 0 {
+					want = ErrBusy
+				}
+			default:
+				if alias == "default" {
+					next.id = s.id
+				} else {
+					next.id = alias
+				}
+				if s.active > 0 && (s.id != next.id || s.active == limits[s.id]) {
+					want = ErrBusy
+					next = s
+				} else {
+					next.active++
+				}
+			}
+			err := m.admit(ctx, false, target)
+			cancel()
+			m.cancel()
+			if !errors.Is(err, want) || (len(m.gate) == 1) != (err == nil) {
+				t.Fatalf("%v %s: err=%v want=%v gate=%d", s, op, err, want, len(m.gate))
+			}
+			if err == nil {
+				if target != nil {
+					m.active++
+				}
+				m.release()
+			}
+			actual := state{m.current.ID, m.active}
+			if actual != next {
+				t.Fatalf("%v %s: got %v want %v", s, op, actual, next)
+			}
+			pending = append(pending, actual)
+		}
+	}
+	if len(seen) != 7 {
+		t.Fatal("unreachable occupancy", seen)
+	}
+}

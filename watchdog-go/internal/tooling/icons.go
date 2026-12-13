@@ -37,9 +37,10 @@ func sampleContours(loops contours) contours {
 
 func fillContours(img *image.NRGBA, loops contours, ink color.NRGBA) {
 	scale := float64(img.Bounds().Dx()) / 64
+	var crossings []float64
 	for y := 0; y < img.Bounds().Dy(); y++ {
 		scanY := (float64(y) + 0.5) / scale
-		var crossings []float64
+		crossings = crossings[:0]
 		for _, loop := range loops {
 			for i, p := range loop {
 				q := loop[(i+1)%len(loop)]
@@ -165,7 +166,9 @@ func GenerateIcons(vectors, output string) error {
 	if err := json.Unmarshal(data, &shapes); err != nil {
 		return err
 	}
-	for _, key := range []string{"sleeping", "ready", "running"} {
+	states := []string{"sleeping", "ready", "running", "starting", "offline"}
+	aliases := map[int]int{0: 4, 1: 3} // sleeping → offline, ready → starting
+	for _, key := range states[:3] {
 		loops := shapes[key]
 		if len(loops) == 0 {
 			return fmt.Errorf("missing %s artwork", key)
@@ -187,22 +190,11 @@ func GenerateIcons(vectors, output string) error {
 	if err := os.Mkdir(output, 0755); err != nil {
 		return err
 	}
-	rendered := map[string]*image.NRGBA{}
-	for _, key := range []string{"sleeping", "ready", "running"} {
-		rendered[key] = rasterIcon(shapes[key])
-	}
-	states := []string{"sleeping", "ready", "running", "starting", "offline"}
+	var guardian []byte
 	preview := image.NewNRGBA(image.Rect(0, 0, 960, 360))
 	draw.Draw(preview, preview.Bounds(), image.NewUniform(color.NRGBA{245, 243, 236, 255}), image.Point{}, draw.Src)
-	for index, state := range states {
-		key := state
-		if state == "offline" {
-			key = "sleeping"
-		}
-		if state == "starting" {
-			key = "ready"
-		}
-		src := rendered[key]
+	for index, key := range states[:3] {
+		src := rasterIcon(shapes[key])
 		pngData, err := pngBytes(src)
 		if err != nil {
 			return err
@@ -211,9 +203,18 @@ func GenerateIcons(vectors, output string) error {
 		if err != nil {
 			return err
 		}
-		for name, data := range map[string][]byte{"watchdog-" + state + ".png": pngData, "watchdog-" + state + ".ico": ico, "watchdog-" + state + ".svg": []byte(svgMarkup(shapes[key]))} {
-			if err := writeNew(filepath.Join(output, name), data); err != nil {
-				return err
+		if key == "ready" {
+			guardian = pngData
+		}
+		names := []string{key}
+		if alias, ok := aliases[index]; ok {
+			names = append(names, states[alias])
+		}
+		for ext, data := range map[string][]byte{".png": pngData, ".ico": ico, ".svg": []byte(svgMarkup(shapes[key]))} {
+			for _, name := range names {
+				if err := writeNew(filepath.Join(output, "watchdog-"+name+ext), data); err != nil {
+					return err
+				}
 			}
 		}
 		draw.Draw(preview, image.Rect(index*192+20, 12, index*192+172, 164), resizeIcon(src, 152), image.Point{}, draw.Over)
@@ -225,9 +226,8 @@ func GenerateIcons(vectors, output string) error {
 		draw.Draw(preview, rect, image.NewUniform(color.NRGBA{36, 38, 32, 255}), image.Point{}, draw.Src)
 		draw.Draw(preview, image.Rect(index*192+80, 316, index*192+112, 348), resizeIcon(src, 32), image.Point{}, draw.Over)
 	}
-	guardian, err := pngBytes(rendered["ready"])
-	if err != nil {
-		return err
+	for src, dst := range aliases {
+		draw.Draw(preview, image.Rect(dst*192, 0, (dst+1)*192, 360), preview, image.Pt(src*192, 0), draw.Src)
 	}
 	if err := writeNew(filepath.Join(output, "guardian-1024.png"), guardian); err != nil {
 		return err

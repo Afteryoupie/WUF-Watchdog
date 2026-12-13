@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"wuf-translate/watchdog-go/internal/launch"
 )
@@ -229,4 +230,94 @@ func TestIconContainersAndGeometry(t *testing.T) {
 	if !strings.Contains(svgMarkup(contours{{{16, 16}, {48, 16}, {48, 48}, {16, 48}}}), "fill-rule=\"evenodd\"") {
 		t.Fatal("fill rule changed")
 	}
+}
+
+func FuzzLoginAgentOwnership(f *testing.F) {
+	for i := range 6 {
+		f.Add(uint8(i), "測試 & Watchdog")
+	}
+	f.Fuzz(func(t *testing.T, kind uint8, name string) {
+		if len(name) > 128 || strings.ContainsAny(name, "/\\\x00") || !utf8.ValidString(name) {
+			return
+		}
+		name = strings.Map(func(r rune) rune {
+			if r < 32 || r == 0xfffe || r == 0xffff {
+				return '_'
+			}
+			return r
+		}, name)
+		home := t.TempDir()
+		app := filepath.Join(home, name+".app")
+		data, err := Plist(LoginAgent(app))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := string(data)
+		switch kind % 6 {
+		case 1:
+			raw = strings.Replace(raw, "</dict>", "<key>KeepAlive</key><integer>1</integer></dict>", 1)
+		case 2:
+			raw = strings.Replace(raw, "<dict>", "<dict><key>Label</key><string>foreign</string>", 1)
+		case 3:
+			raw = strings.Replace(raw, "</array>", "<integer>2</integer></array>", 1)
+		case 4:
+			raw = strings.TrimSuffix(raw, "</plist>\n")
+		case 5:
+			raw = strings.Replace(raw, "<true/>", "<false/>", 1)
+		}
+		path := filepath.Join(home, "Library", "LaunchAgents", LoginLabel+".plist")
+		put(t, path, raw)
+		calls := 0
+		err = InstallMac("disable-autostart", app, home, func() error { calls++; return nil })
+		after, readErr := os.ReadFile(path)
+		if kind%6 == 0 {
+			if calls != 1 || err != nil || !errors.Is(readErr, os.ErrNotExist) {
+				t.Fatal(calls, err, readErr)
+			}
+		} else if calls != 0 || readErr != nil || string(after) != raw {
+			t.Fatal("foreign login agent changed", kind, calls, readErr)
+		}
+	})
+}
+
+func FuzzGoLicenseLayout(f *testing.F) {
+	for mask := range 8 {
+		f.Add(byte(mask), "Go license\n")
+	}
+	f.Fuzz(func(t *testing.T, mask byte, license string) {
+		if len(license) > 8192 {
+			return
+		}
+		dir := t.TempDir()
+		root := filepath.Join(dir, "libexec")
+		if err := os.Mkdir(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(dir, "GO-LICENSE.txt")
+		want := ""
+		if mask&1 != 0 {
+			want = "parent" + license
+			put(t, filepath.Join(dir, "LICENSE"), want)
+		}
+		if mask&2 != 0 {
+			want = "root" + license
+			put(t, filepath.Join(root, "LICENSE"), want)
+		}
+		if mask&4 != 0 {
+			want = "existing"
+			put(t, dest, want)
+		}
+		err := copyGoLicense(root, dest)
+		if (err == nil) != (mask&3 != 0 && mask&4 == 0) {
+			t.Fatal(mask, err)
+		}
+		actual, readErr := os.ReadFile(dest)
+		if want == "" {
+			if !os.IsNotExist(readErr) {
+				t.Fatal("unexpected destination", readErr)
+			}
+		} else if readErr != nil || string(actual) != want {
+			t.Fatal(mask, readErr)
+		}
+	})
 }

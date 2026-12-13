@@ -28,3 +28,24 @@ func TestPanelLiveCountdownAndBusyState(t *testing.T) {
 		t.Fatal("offline controls enabled")
 	}
 }
+
+func FuzzModelMenuState(f *testing.F) {
+	f.Add(uint8(0), false, uint8(0), true)
+	f.Add(uint8(1), false, uint8(0), true)
+	f.Fuzz(func(t *testing.T, phase uint8, busy bool, active uint8, current bool) {
+		phase %= 4
+		var data *Snapshot
+		if phase != 0 {
+			data = &Snapshot{Status: []string{"", "sleeping", "starting", "running"}[phase], ActiveRequests: int(active), Models: []core.Model{{ID: "candidate"}}}
+			if current {
+				data.CurrentModelID = "candidate"
+			}
+		}
+		view := panelState(data, 0, busy, "")
+		enabled, checked := view.modelChoice(data, "candidate")
+		want := (phase == 1 || phase == 3 && !current) && !busy && active == 0
+		if enabled != want || checked != (current && phase != 0) {
+			t.Fatal(phase, busy, active, current, enabled, checked)
+		}
+	})
+}

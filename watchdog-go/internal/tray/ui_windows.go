@@ -2,6 +2,7 @@
 package tray
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -86,25 +87,24 @@ func wide(value string) *uint16       { result, _ := syscall.UTF16PtrFromString(
 func pointer[T any](value *T) uintptr { return uintptr(unsafe.Pointer(value)) }
 
 type controller struct {
-	ctx                     context.Context
-	cancel                  context.CancelFunc
-	client                  *Client
-	hwnd                    uintptr
-	mu                      sync.Mutex
-	data                    *Snapshot
-	updated                 time.Time
-	feedback                string
-	busy, quitting          bool
-	wake                    chan struct{}
-	wg                      sync.WaitGroup
-	icons                   map[string]uintptr
-	ownedIcons              []uintptr
-	popup      uintptr
-	modelMenu  uintptr
-	actions    map[uint32]menuAction
-	modelIDs                map[uint32]string
-	taskbarMessage          uint32
-	panel                   *nativePanel
+	ctx            context.Context
+	cancel         context.CancelFunc
+	client         *Client
+	hwnd           uintptr
+	mu             sync.Mutex
+	data           *Snapshot
+	updated        time.Time
+	feedback       string
+	busy, quitting bool
+	wake           chan struct{}
+	wg             sync.WaitGroup
+	icons          map[string]uintptr
+	ownedIcons     []uintptr
+	popup          uintptr
+	modelMenu      uintptr
+	actions        map[uint32]menuAction
+	taskbarMessage uint32
+	panel          *nativePanel
 }
 
 func Run(ctx context.Context, client *Client, assets, swift string, ownerPID int, showPanel bool) error {
@@ -295,7 +295,7 @@ func (c *controller) poll(ownerPID int) {
 	}
 }
 
-func (c *controller) append(menu uintptr, id uint32, text string, enabled, checked bool) {
+func menuFlags(enabled, checked bool) uintptr {
 	flags := uintptr(0)
 	if !enabled {
 		flags |= 1
@@ -303,7 +303,17 @@ func (c *controller) append(menu uintptr, id uint32, text string, enabled, check
 	if checked {
 		flags |= 8
 	}
-	appendMenu.Call(menu, flags, uintptr(id), pointer(wide(strings.ReplaceAll(text, "&", "&&"))))
+	return flags
+}
+
+func updateItem(menu, id uintptr, enabled, checked bool) {
+	flags := menuFlags(enabled, checked)
+	checkMenu.Call(menu, id, flags&8)
+	enableMenu.Call(menu, id, flags&1)
+}
+
+func (c *controller) append(menu uintptr, id uint32, text string, enabled, checked bool) {
+	appendMenu.Call(menu, menuFlags(enabled, checked), uintptr(id), pointer(wide(strings.ReplaceAll(text, "&", "&&"))))
 }
 func separator(menu uintptr) { appendMenu.Call(menu, 0x800, 0, 0) }
 
@@ -320,7 +330,6 @@ func (c *controller) showMenu() {
 	c.popup = menu
 	defer func() { c.popup = 0 }()
 	c.actions = map[uint32]menuAction{}
-	c.modelIDs = map[uint32]string{}
 	c.mu.Lock()
 	data, busy, feedback := c.data, c.busy, c.feedback
 	c.mu.Unlock()
@@ -333,11 +342,12 @@ func (c *controller) showMenu() {
 	models, _, _ := createPopup.Call()
 	c.modelMenu = models
 	if data != nil {
+		view := panelState(data, 0, busy, feedback)
 		for index, model := range data.Models {
 			id := uint32(1000 + index)
-			c.append(models, id, Compact(model.Name), !busy && data.Status != "starting" && data.ActiveRequests == 0, model.ID == data.CurrentModelID)
-			c.actions[id] = menuAction{"switch", url.Values{"model": {model.ID}}}
-			c.modelIDs[id] = model.ID
+			enabled, checked := view.modelChoice(data, cmp.Or(model.SwitchKey, model.ID))
+			c.append(models, id, cmp.Or(model.SwitchKey, Compact(model.Name)), enabled, checked)
+			c.actions[id] = menuAction{"switch", url.Values{"model": {cmp.Or(model.SwitchKey, model.ID)}}}
 		}
 	}
 	if data == nil || len(data.Models) == 0 {
@@ -409,39 +419,22 @@ func (c *controller) updatePopup() {
 	c.mu.Lock()
 	data, busy, feedback, updated := c.data, c.busy, c.feedback, c.updated
 	c.mu.Unlock()
-	state := "未連線"
-	primary := "啟動模型"
-	if data != nil {
-		switch data.Status {
-		case "starting":
-			state = "模型載入中…"
-		case "running":
-			state = "準備就緒"
-			if data.ActiveRequests > 0 {
-				state = "推論中"
-			}
-			primary = "立即休眠"
-		default:
-			state = "休眠待命"
-		}
-		if feedback == "" {
-			feedback = Compact(data.CurrentModel)
-		}
+	elapsed := time.Since(updated)
+	view := panelState(data, elapsed, busy, feedback)
+	if data != nil && feedback == "" {
+		feedback = view.model
 	}
-	if busy {
-		state = "正在處理…"
+	for id, text := range map[uint32]string{10: view.status, 11: "休眠倒數：" + Countdown(data, elapsed), 12: Compact(feedback), 20: view.primary} {
+		modifyMenu.Call(c.popup, uintptr(id), menuFlags(id == 20 && view.primaryEnabled, false), uintptr(id), pointer(wide(strings.ReplaceAll(text, "&", "&&"))))
 	}
-	for id, text := range map[uint32]string{10: state, 11: "休眠倒數：" + Countdown(data, time.Since(updated)), 12: Compact(feedback), 20: primary} {
-		flags := uintptr(0)
-		if id == 10 || id == 11 || id == 12 {
-			flags = 1
+	updateItem(c.popup, 21, data != nil && !busy, view.checked)
+	for id, action := range c.actions {
+		if action.path == "switch" {
+			enabled, checked := view.modelChoice(data, action.query.Get("model"))
+			updateItem(c.modelMenu, uintptr(id), enabled, checked)
 		}
-		modifyMenu.Call(c.popup, uintptr(id), flags, uintptr(id), pointer(wide(strings.ReplaceAll(text, "&", "&&"))))
 	}
 	if data == nil {
-		for _, id := range []uint32{20, 21} {
-			enableMenu.Call(c.popup, uintptr(id), 1)
-		}
 		return
 	}
 	// Refresh the parent label while the popup is open, retaining its submenu.
@@ -458,30 +451,6 @@ func (c *controller) updatePopup() {
 		primaryPath = "sleep"
 	}
 	c.actions[20] = menuAction{primaryPath, nil}
-	flag := uintptr(0)
-	if data.AutoSleepEnabled {
-		flag = 8
-	}
-	checkMenu.Call(c.popup, 21, flag)
-	for id, enabled := range map[uint32]bool{20: !busy && data.Status != "starting" && data.ActiveRequests == 0, 21: !busy} {
-		flag := uintptr(0)
-		if !enabled {
-			flag = 1
-		}
-		enableMenu.Call(c.popup, uintptr(id), flag)
-	}
-	for id, model := range c.modelIDs {
-		checked := uintptr(0)
-		if model == data.CurrentModelID {
-			checked = 8
-		}
-		checkMenu.Call(c.modelMenu, uintptr(id), checked)
-		flag := uintptr(0)
-		if busy || data.Status == "starting" || data.ActiveRequests > 0 || (model == data.CurrentModelID && data.Status == "running") {
-			flag = 1
-		}
-		enableMenu.Call(c.modelMenu, uintptr(id), flag)
-	}
 }
 
 func (c *controller) action(action menuAction) {

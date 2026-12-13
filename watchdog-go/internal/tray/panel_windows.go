@@ -2,6 +2,7 @@
 package tray
 
 import (
+	"cmp"
 	"fmt"
 	"log"
 	"net/url"
@@ -483,7 +484,7 @@ func (p *nativePanel) choose(menu uintptr, control uint32) uint32 {
 func (p *nativePanel) models() {
 	c := p.owner
 	c.mu.Lock()
-	data := c.data
+	data, busy := c.data, c.busy
 	c.mu.Unlock()
 	if data == nil {
 		return
@@ -492,14 +493,15 @@ func (p *nativePanel) models() {
 	if menu == 0 {
 		return
 	}
-	choices := map[uint32]string{}
+	view := panelState(data, 0, busy, "")
 	for i, model := range data.Models {
 		id := uint32(1000 + i)
-		c.append(menu, id, model.Name, model.ID != data.CurrentModelID || data.Status != "running", model.ID == data.CurrentModelID)
-		choices[id] = model.ID
+		enabled, checked := view.modelChoice(data, cmp.Or(model.SwitchKey, model.ID))
+		c.append(menu, id, cmp.Or(model.SwitchKey, model.Name), enabled, checked)
 	}
-	if model, ok := choices[p.choose(menu, 100)]; ok {
-		c.action(menuAction{"switch", url.Values{"model": {model}}})
+	if index := p.choose(menu, 100) - 1000; index < uint32(len(data.Models)) {
+		model := data.Models[index]
+		c.action(menuAction{"switch", url.Values{"model": {cmp.Or(model.SwitchKey, model.ID)}}})
 		p.refresh()
 	}
 }

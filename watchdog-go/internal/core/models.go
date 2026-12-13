@@ -6,12 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
 
 type Model struct {
 	ID            string `json:"id"`
+	SwitchKey     string `json:"switch_key,omitempty"`
 	Name          string `json:"name"`
 	Path          string `json:"path"`
 	Type          string `json:"type"`
@@ -48,11 +50,24 @@ func modelPriority(id string) int {
 	}
 }
 
+// ReadDir already classifies ordinary files. Follow symlinks and Windows reparse points.
+func entryMode(entry os.DirEntry, path string) (os.FileMode, error) {
+	if mode := entry.Type(); mode&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		return mode, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode(), nil
+}
+
 func Discover(c Config) ([]Model, error) {
 	models := []Model{}
 	add := func(id, path, kind string, translation bool) {
-		models = append(models, Model{id, id, path, kind, translation, int(c.IdleTimeout.Seconds())})
+		models = append(models, Model{ID: id, Name: id, Path: path, Type: kind, IsTranslation: translation, IdleTimeout: int(c.IdleTimeout.Seconds())})
 	}
+	var apple Model
 	if c.Platform == "darwin" {
 		if isFile(c.Binaries.AppleAPI) {
 			add("apple-intelligence-translation", "permissive", "apple-api", true)
@@ -61,6 +76,7 @@ func Discover(c Config) ([]Model, error) {
 		}
 		if len(models) > 0 {
 			models[0].Name = "Apple Foundation Models"
+			apple = models[0]
 		}
 	}
 	entries, err := os.ReadDir(c.ModelsDir)
@@ -70,20 +86,22 @@ func Discover(c Config) ([]Model, error) {
 		}
 		return nil, err
 	}
+	root, err := filepath.Abs(c.ModelsDir)
+	if err != nil {
+		return nil, err
+	}
+	models = slices.Grow(models, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") || strings.Contains(strings.ToLower(name), "mmproj") {
 			continue
 		}
-		path, err := filepath.Abs(filepath.Join(c.ModelsDir, name))
+		path := filepath.Join(root, name)
+		mode, err := entryMode(entry, path)
 		if err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, err
-		}
-		if info.IsDir() {
+		if mode.IsDir() {
 			if isFile(filepath.Join(path, "rl_agent_config.json")) {
 				continue
 			}
@@ -95,8 +113,11 @@ func Discover(c Config) ([]Model, error) {
 			for _, child := range children {
 				if !child.IsDir() && strings.EqualFold(filepath.Ext(child.Name()), ".gguf") &&
 					!strings.Contains(strings.ToLower(child.Name()), "mmproj") {
-					weight = filepath.Join(path, child.Name())
-					break
+					candidate := filepath.Join(path, child.Name())
+					if mode, err := entryMode(child, candidate); err == nil && mode.IsRegular() {
+						weight = candidate
+						break
+					}
 				}
 			}
 			if weight != "" {
@@ -104,12 +125,24 @@ func Discover(c Config) ([]Model, error) {
 			} else if kind := mlxModelType(c, path); kind != "" {
 				add(name, path, kind, kind == "plamo-mlx" || isTranslation(name))
 			}
-		} else if info.Mode().IsRegular() && strings.EqualFold(filepath.Ext(name), ".gguf") {
+		} else if mode.IsRegular() && strings.EqualFold(filepath.Ext(name), ".gguf") {
 			id := strings.TrimSuffix(name, filepath.Ext(name))
 			add(id, path, "gguf", isTranslation(id))
 		}
 	}
 	sort.SliceStable(models, func(i, j int) bool { return modelPriority(models[i].ID) < modelPriority(models[j].ID) })
+	// Retain the public ID. Use paths for duplicate IDs and reserved aliases.
+	seen := make(map[string]int, len(models))
+	for i, m := range models {
+		if m.ID == "default" || m.ID == apple.Name || m.ID == apple.Path {
+			models[i].SwitchKey = m.Path
+		} else if first, ok := seen[m.ID]; ok {
+			models[first].SwitchKey = models[first].Path
+			models[i].SwitchKey = m.Path
+		} else {
+			seen[m.ID] = i
+		}
+	}
 	return models, nil
 }
 
@@ -122,30 +155,42 @@ func FindModel(models []Model, alias string) (Model, bool) {
 	return Model{}, false
 }
 
-func LoadLastModel(dataDir string) (string, error) {
+type savedModel struct {
+	ID   string `json:"id"`
+	Path string `json:"path,omitempty"`
+}
+
+func loadSelection(dataDir string) (savedModel, error) {
+	var saved savedModel
 	data, err := os.ReadFile(filepath.Join(dataDir, "last_model.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return saved, nil
 	}
+	if err != nil {
+		return saved, err
+	}
+	err = json.Unmarshal(data, &saved)
+	if saved.Path == "" {
+		saved.ID = strings.TrimSpace(saved.ID)
+	}
+	return saved, err
+}
+
+func LoadLastModel(dataDir string) (string, error) {
+	saved, err := loadSelection(dataDir)
 	if err != nil {
 		return "", err
 	}
-	var saved struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(saved.ID), nil
+	return saved.ID, nil
 }
 
-func SaveLastModel(dataDir, id string) error {
+func SaveLastModel(dataDir, id string) error { return savedModel{ID: id}.save(dataDir) }
+
+func (saved savedModel) save(dataDir string) error {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(struct {
-		ID string `json:"id"`
-	}{id})
+	data, err := json.Marshal(saved)
 	if err != nil {
 		return err
 	}

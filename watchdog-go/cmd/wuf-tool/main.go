@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -83,16 +82,7 @@ func execute(ctx context.Context, args []string) error {
 			return err
 		}
 		err = tooling.InstallMac(*action, *app, home, func() error {
-			cmd := exec.CommandContext(ctx, "/bin/launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid())+"/"+tooling.LoginLabel)
-			data, err := cmd.CombinedOutput()
-			if err != nil {
-				var exit *exec.ExitError
-				if errors.As(err, &exit) && (exit.ExitCode() == 3 || exit.ExitCode() == 113) {
-					return nil
-				}
-				return fmt.Errorf("launchctl failed, entry preserved: %w: %s", err, data)
-			}
-			return nil
+			return tooling.Bootout(ctx)
 		})
 		if err == nil {
 			fmt.Println("Completed", *action, "without changing foreign registrations or model data.")
